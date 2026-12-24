@@ -1,0 +1,47 @@
+{
+  "running": false,
+  "proxies": [
+    {
+      "id": "local-socks5",
+      "name": "Local SOCKS5",
+      "protocol": "Socks5",
+      "host": "127.0.0.1",
+      "port": 1080,
+      "username": null,
+      "password_ref": null,
+      "enabled": true,
+      "health": "Unknown",
+      "latency_ms": null
+    }
+  ],
+  "rules": [
+    {
+      "id": "web-via-proxy",
+      "order": 1,
+      "enabled": true,
+      "process_pattern": null,
+      "host_pattern": "*.example.com",
+      "ports": [
+        { "start": 443, "end": 443 }
+      ],
+      "action": "Proxy",
+      "proxy_id": "local-socks5"
+    }
+  ],
+  "settings": {
+    "locale": "ZhCn",
+    "dns_mode": "System",
+    "resolve_hostnames_remotely": true,
+    "allow_loopback": true,
+    "log_retention_days": 7,
+    "start_with_windows": false,
+    "minimize_to_tray": false
+  },
+  "stats": {
+    "active_rules": 1,
+    "bytes_today": 0,
+    "blocked_requests": 0,
+    "median_latency_ms": 0
+  },
+  "activity": []
+}

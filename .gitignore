@@ -1,0 +1,36 @@
+# Cargo and packaged builds
+/target/
+/dist/
+/delivery/
+*.zip
+*.exe
+*.dll
+*.pdb
+*.bgra
+
+# Local profiles, credentials and logs
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.ppx
+*.log
+/profiles/
+/*.json
+/.cargo/credentials*
+
+# Local screenshots, design studies and recovery notes
+/relay-dashboard*.png
+/RelayN-Icons*/
+/RelayN-B1-Finalists/
+/RelayN-Arrows/
+/capture_relay_window.cs
+/RECOVERY-CT.md*
+/scripts/make_logo_concepts.py
+
+# Editor state
+/.vs/
+/.idea/
+Thumbs.db
+Desktop.ini

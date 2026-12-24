@@ -1,0 +1,56 @@
+[package]
+name = "relay"
+version = "0.1.0"
+edition = "2021"
+description = "Bilingual rule-based proxy routing client built with Rust and GPUI"
+license = "MIT"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+anyhow = "1"
+roxmltree = "0.21"
+rand = "0.9"
+base64 = "0.22"
+native-tls = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+unicode-segmentation = "1.14"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+# Mature TUN-to-proxy engine for full-system TCP, UDP and DNS forwarding.
+# Windows runtime requires the official Wintun DLL and administrator rights.
+tun2proxy = { version = "0.8.10", default-features = false, features = ["udpgw"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "sync", "io-util"] }
+tokio-native-tls = "0.3"
+# GPUI is currently consumed from the Zed workspace. Pin a tested revision before release.
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "bcff3921e02b3c5f80e83195310d149c70c13af9", default-features = false, features = ["image"] }
+gpui_platform = { package = "gpui_platform", git = "https://github.com/zed-industries/gpui", rev = "bcff3921e02b3c5f80e83195310d149c70c13af9", default-features = false, features = ["image"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+tun = { version = "0.8.17", features = ["async"] }
+ipstack = "1.1.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_Diagnostics_Etw", "Win32_System_LibraryLoader", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Threading",
+    "Win32_Networking_WinInet",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+] }
+
+
+
+[features]
+ui-tests = ["gpui/test-support", "gpui_platform/headless-renderer", "gpui_platform/text-system"]
