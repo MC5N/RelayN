@@ -4652,14 +4652,16 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "relay"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
  "embed-resource",
+ "etherparse",
  "gpui",
  "gpui_platform",
+ "hickory-proto",
  "ipstack",
  "native-tls",
  "rand 0.9.5",
@@ -5770,8 +5772,6 @@ dependencies = [
 [[package]]
 name = "tun2proxy"
 version = "0.8.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ba42e9cd9a82bcb07447839ee7b68d1915d0140ea79f41351f04ae827b5f20a"
 dependencies = [
  "android_logger",
  "async-trait",

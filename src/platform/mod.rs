@@ -1,7 +1,7 @@
 use anyhow::Result;
 use std::sync::Arc;
 
-use crate::model::{ProxyEndpoint, RouteRule};
+use crate::model::ProxyEndpoint;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -15,7 +15,6 @@ pub trait TrafficRouter: Send + Sync {
     fn install(&self) -> Result<(), PlatformError>;
     fn uninstall(&self) -> Result<(), PlatformError>;
     fn set_running(&self, running: bool) -> Result<(), PlatformError>;
-    fn apply_rules(&self, rules: &[RouteRule]) -> Result<(), PlatformError>;
 
     fn shutdown_service(&self) -> Result<(), PlatformError> {
         Ok(())
@@ -53,12 +52,6 @@ impl TrafficRouter for UnsupportedTrafficRouter {
     }
 
     fn set_running(&self, _running: bool) -> Result<(), PlatformError> {
-        Err(PlatformError::Unavailable(
-            "no platform adapter for this OS".into(),
-        ))
-    }
-
-    fn apply_rules(&self, _rules: &[RouteRule]) -> Result<(), PlatformError> {
         Err(PlatformError::Unavailable(
             "no platform adapter for this OS".into(),
         ))

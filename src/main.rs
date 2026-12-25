@@ -1,5 +1,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod app_icons;
+mod connection_controls;
+mod connection_view;
 mod connections;
 mod controls;
 mod core;
@@ -7,14 +10,18 @@ mod desktop;
 #[cfg(all(test, feature = "ui-tests", windows))]
 mod desktop_tests;
 mod editor;
+#[cfg(windows)]
+mod flow_dns;
 mod flow_names;
 mod flow_router;
 mod forms;
 mod i18n;
 mod inputs;
+mod list_controls;
 mod model;
 mod monitor;
 mod net_events;
+mod network_worker;
 mod observer;
 mod platform;
 mod rule_engine;
@@ -23,6 +30,8 @@ mod rule_engine_guest_tests;
 #[cfg(windows)]
 mod rule_udp;
 mod storage;
+#[cfg(windows)]
+mod tcp_dns;
 mod theme;
 mod titlebar;
 mod traffic;
@@ -66,6 +75,7 @@ use tunnel::{TunnelController, TunnelState};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Connections,
+    ConnectionSettings,
     Dns,
     Chains,
     About,
@@ -80,7 +90,6 @@ enum Panel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingToggle {
     ResolveHostnamesRemotely,
-    AllowLoopback,
     StartWithWindows,
     MinimizeToTray,
     CloseToTray,
@@ -96,10 +105,14 @@ enum EditField {
     RuleName,
     ChainName,
     DnsNames,
+    DnsServers,
     RuleProcess,
     RuleHost,
     RulePort,
     ConnectionFilter,
+    ExcludeProcesses,
+    ExcludeTargets,
+    Retention(usize),
     LogFilter,
 }
 
@@ -117,7 +130,6 @@ struct RelayApp {
     network_events: net_events::NetEvents,
     rule_engine: rule_engine::RuleEngine,
     connection_filter: String,
-    routed_only: bool,
     tunnel_confirmation_open: bool,
     notice: Option<String>,
     notice_version: u64,
@@ -143,6 +155,7 @@ struct RelayApp {
     delete_pending: Option<String>,
     field_error: Option<(EditField, String)>,
     desk: desktop::Desktop,
+    app_icons: app_icons::Icons,
     monitor: monitor::Monitor,
     log_filter: String,
     active_field: Option<EditField>,
@@ -153,11 +166,10 @@ struct RelayApp {
 
 impl RelayApp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let profile_store = ProfileStore::new(ProfileStore::default_path());
-        let mut state = profile_store.load().unwrap_or_default();
-        if !profile_store.path().exists() {
-            state.rules.push(model::localhost_rule());
-        }
+        let (profile_store, mut state, load_warning) =
+            ProfileStore::open(ProfileStore::default_path());
+        let mut cleanup_pending = state.prune_activity(SystemTime::now());
+        let mut last_cleanup: Option<std::time::Instant> = None;
         normalize_rule_order(&mut state.rules);
         state.stats.active_rules = state.rules.iter().filter(|rule| rule.enabled).count();
         #[cfg(windows)]
@@ -168,10 +180,16 @@ impl RelayApp {
                 }
             }
         }
-        let (service_child, service_ready) = start_bundled_service();
-        if !service_ready {
-            state.running = false;
-        }
+        // The single-instance lock is held. WinINet ownership belongs to the
+        // previous UI process, even when its pipe service survived a crash.
+        #[cfg(windows)]
+        let recovery = platform::windows::recover_stale_system_proxy_snapshot();
+        #[cfg(not(windows))]
+        let recovery = Ok(());
+        let was_running = state.running;
+        let recovery_warning = reconcile_system_proxy(&mut state, recovery);
+        cleanup_pending |= state.running != was_running;
+        let service_child = start_bundled_service();
         let mut rule_engine = rule_engine::RuleEngine::new(&state);
         if state.settings.rule_routing_on_open && !state.running {
             let _ = rule_engine.start();
@@ -183,6 +201,14 @@ impl RelayApp {
                 .await;
             if this
                 .update(cx, |this, cx| {
+                    if last_cleanup.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
+                        let expired = this.state.prune_activity(SystemTime::now());
+                        cleanup_pending = (expired || cleanup_pending) && !this.persist(cx);
+                        last_cleanup = Some(std::time::Instant::now());
+                        if expired {
+                            cx.notify();
+                        }
+                    }
                     #[cfg(windows)]
                     this.sync_tray();
                     if this.rule_engine.status() == rule_engine::Status::Running
@@ -191,10 +217,11 @@ impl RelayApp {
                         this.state.settings.rule_routing_on_open = true;
                         this.persist(cx);
                     }
+                    let icons_ready = this.app_icons.poll(cx);
                     if !this.monitor.paused {
                         this.refresh_monitor();
                         cx.notify();
-                    } else if this.rule_engine.active() {
+                    } else if icons_ready || this.rule_engine.active() {
                         cx.notify();
                     }
                 })
@@ -204,7 +231,7 @@ impl RelayApp {
             }
         })
         .detach();
-        Self::with_sources(
+        let mut app = Self::with_sources(
             state,
             profile_store,
             service_child,
@@ -212,7 +239,17 @@ impl RelayApp {
             observer::ConnectionObserver::start(),
             net_events::NetEvents::start(),
             cx,
-        )
+        );
+        let warnings = [load_warning, recovery_warning]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if !warnings.is_empty() {
+            let message = warnings.join("\n");
+            app.record_event("ERROR", "Startup warning", &message);
+            app.notice = Some(message);
+        }
+        app
     }
 
     fn with_sources(
@@ -234,7 +271,6 @@ impl RelayApp {
             network_events,
             rule_engine,
             connection_filter: String::new(),
-            routed_only: false,
             router: create_router(),
             profile_store,
             service_child,
@@ -264,6 +300,7 @@ impl RelayApp {
             delete_pending: None,
             field_error: None,
             desk: Default::default(),
+            app_icons: Default::default(),
             monitor: Default::default(),
             log_filter: String::new(),
             active_field: None,
@@ -302,17 +339,15 @@ impl RelayApp {
             if kind == "ERROR" { 0 } else { 1 },
             format!("[{kind}] {title}  {detail}"),
         );
+        if self.state.settings.log_retention_days == 0 {
+            return;
+        }
         self.state.activity.push(model::ActivityEvent {
             at: format!("{at}"),
             kind: kind.to_string(),
             title,
             detail,
         });
-        if self.state.activity.len() > 2000 {
-            self.state
-                .activity
-                .drain(0..self.state.activity.len() - 2000);
-        }
     }
 
     fn mutate_field(&mut self, field: EditField, f: impl FnOnce(&mut String)) {
@@ -325,13 +360,20 @@ impl RelayApp {
             EditField::RuleName => &mut self.rule_name,
             EditField::ChainName => &mut self.desk.chain.name,
             EditField::DnsNames => &mut self.desk.dns_names,
+            EditField::DnsServers => &mut self.desk.dns_servers,
             EditField::RuleProcess => &mut self.rule_process,
             EditField::RuleHost => &mut self.rule_host,
             EditField::RulePort => &mut self.rule_ports,
             EditField::ConnectionFilter => &mut self.connection_filter,
+            EditField::ExcludeProcesses => &mut self.desk.display.exclude_processes,
+            EditField::ExcludeTargets => &mut self.desk.display.exclude_hosts,
+            EditField::Retention(i) => &mut self.desk.retention[i],
             EditField::LogFilter => &mut self.log_filter,
         };
         f(target);
+        if field == EditField::ConnectionFilter {
+            self.check_selection();
+        }
         if self
             .field_error
             .as_ref()
@@ -399,6 +441,7 @@ impl RelayApp {
             .proxy_editing
             .clone()
             .unwrap_or_else(|| next_id("proxy"));
+        let state_before = self.state.clone();
         let previous = self
             .state
             .proxies
@@ -431,7 +474,8 @@ impl RelayApp {
         endpoint.port = port;
         endpoint.username = (!self.proxy_username.trim().is_empty())
             .then(|| self.proxy_username.trim().to_string());
-        if self.proxy_password.trim().is_empty()
+        if self.proxy_password.is_empty()
+            && endpoint.username.is_some()
             && endpoint.username != previous.as_ref().and_then(|(_, p)| p.username.clone())
             && previous
                 .as_ref()
@@ -447,18 +491,53 @@ impl RelayApp {
                 cx,
             );
         }
-        endpoint.password_ref = if !self.proxy_password.trim().is_empty() {
+        if endpoint.username.is_none() && !self.proxy_password.is_empty() {
+            return self.invalid(
+                EditField::ProxyUsername,
+                self.tr(
+                    "使用密码时请填写用户名。",
+                    "Enter a username to use a password.",
+                ),
+                cx,
+            );
+        }
+        let saved_password_exists = previous.as_ref().is_some_and(|(_, proxy)| {
+            proxy.username == endpoint.username && proxy.password_ref.is_some()
+        });
+        if endpoint.protocol != ProxyProtocol::Socks4
+            && endpoint.username.is_some()
+            && self.proxy_password.is_empty()
+            && !saved_password_exists
+        {
+            return self.invalid(
+                EditField::ProxyPassword,
+                self.tr(
+                    "此协议需要密码，请填写密码后再保存。",
+                    "This protocol requires a password. Enter one before saving.",
+                ),
+                cx,
+            );
+        }
+        #[cfg(windows)]
+        let removed_credential = (previous.is_some() && endpoint.username.is_none())
+            .then(|| platform::credentials::target_for_proxy(&id));
+        #[cfg(windows)]
+        let mut pending_credential = None;
+        endpoint.password_ref = if !self.proxy_password.is_empty() {
             let reference = format!("Relay/Proxy/{}", endpoint.id);
             #[cfg(windows)]
             {
+                use crate::core::proxy_service::CredentialProvider;
+                let prior = platform::credentials::WindowsCredentialProvider.resolve(&reference);
                 if let Err(error) = platform::credentials::save(
                     &reference,
                     self.proxy_username.trim(),
-                    self.proxy_password.trim(),
+                    &self.proxy_password,
                 ) {
                     self.set_notice(format!("Credential was not saved: {error}"), cx);
                     return;
                 }
+                pending_credential = Some((reference.clone(), prior));
             }
             Some(reference)
         } else if self.proxy_username.trim().is_empty() {
@@ -484,33 +563,74 @@ impl RelayApp {
                 .is_some_and(|p| p.id == id)
         {
             if let Err(error) = self.router.configure_proxy(Some(&endpoint)) {
-                if let Some((index, old)) = previous {
-                    self.state.proxies[index] = old;
-                    let restored = self.state.proxies[index].clone();
-                    let _ = self.router.configure_proxy(Some(&restored));
-                } else {
-                    self.state.proxies.pop();
-                    let fallback = self
-                        .state
-                        .proxies
-                        .iter()
-                        .find(|proxy| proxy.enabled)
-                        .cloned();
-                    let _ = self.router.configure_proxy(fallback.as_ref());
-                }
-                self.set_notice(format!("Proxy was not saved: {error}"), cx);
+                self.state = state_before.clone();
+                self.rule_engine.update(&self.state);
+                let restored = self
+                    .state
+                    .proxies
+                    .iter()
+                    .find(|proxy| proxy.enabled)
+                    .cloned();
+                let restore_error = self
+                    .router
+                    .configure_proxy(restored.as_ref())
+                    .err()
+                    .map(|error| format!("; previous proxy restore failed: {error}"))
+                    .unwrap_or_default();
+                #[cfg(windows)]
+                let credential_error = rollback_pending_credential(&mut pending_credential)
+                    .map(|error| format!("; credential restore failed: {error}"))
+                    .unwrap_or_default();
+                #[cfg(not(windows))]
+                let credential_error = String::new();
+                self.set_notice(
+                    format!("Proxy was not saved: {error}{restore_error}{credential_error}"),
+                    cx,
+                );
                 return;
             }
         }
-        self.proxy_checks.remove(&id);
         self.record_event(
             "PROXY",
             "Proxy saved",
             format!("{} · {}:{}", endpoint.name, endpoint.host, endpoint.port),
         );
-        self.cancel_editor(cx);
         if !self.persist(cx) {
+            self.monitor.log.pop_back();
+            self.state = state_before;
+            self.rule_engine.update(&self.state);
+            #[cfg(windows)]
+            self.sync_tray();
+            if self.state.running {
+                let restored = self
+                    .state
+                    .proxies
+                    .iter()
+                    .find(|proxy| proxy.enabled)
+                    .cloned();
+                let _ = self.router.configure_proxy(restored.as_ref());
+            }
+            #[cfg(windows)]
+            if let Some(error) = rollback_pending_credential(&mut pending_credential) {
+                self.set_notice(
+                    format!("Profile save failed and credential restore failed: {error}"),
+                    cx,
+                );
+            }
             return;
+        }
+        self.proxy_checks.remove(&id);
+        self.cancel_editor(cx);
+        #[cfg(windows)]
+        if let Some(reference) = removed_credential {
+            if let Err(error) = platform::credentials::remove(&reference) {
+                return self.set_notice(
+                    format!(
+                        "免认证已保存，但旧凭据清理失败 / Could not remove old credential: {error}"
+                    ),
+                    cx,
+                );
+            }
         }
         self.set_notice(self.tr("代理节点已保存。", "Proxy saved."), cx);
     }
@@ -534,30 +654,49 @@ impl RelayApp {
             return;
         };
         let was_primary = self.state.proxies.iter().position(|p| p.enabled) == Some(index);
-        let removed = self.state.proxies.remove(index);
+        let mut updated = self.state.clone();
+        let removed = updated.proxies.remove(index);
+        let replacement = updated.proxies.iter().find(|proxy| proxy.enabled);
+        updated.running &= replacement.is_some();
+        if let Err(error) = self.profile_store.save(&updated) {
+            self.set_notice(
+                format!("删除失败 / Could not save proxy removal: {error}"),
+                cx,
+            );
+            return;
+        }
         if self.state.running && was_primary {
-            let replacement = self
-                .state
-                .proxies
-                .iter()
-                .find(|proxy| proxy.enabled)
-                .cloned();
-            if let Err(error) = self.router.configure_proxy(replacement.as_ref()) {
-                self.state.proxies.insert(index, removed);
+            if let Err(error) = self.change_system_endpoint(replacement) {
                 let _ = self
                     .router
                     .configure_proxy(Some(&self.state.proxies[index]));
+                if let Err(rollback) = self.profile_store.save(&self.state) {
+                    self.set_notice(
+                        format!(
+                            "Proxy switch failed: {error}; profile rollback failed: {rollback}"
+                        ),
+                        cx,
+                    );
+                    return;
+                }
                 self.set_notice(format!("Proxy was not removed: {error}"), cx);
                 return;
             }
         }
-        #[cfg(windows)]
-        if let Some(reference) = removed.password_ref.as_deref() {
-            let _ = platform::credentials::remove(reference);
-        }
+        self.state = updated;
         self.proxy_checks.remove(&id);
         self.record_event("PROXY", "Proxy removed", removed.name);
-        if !self.persist(cx) {
+        let saved_event = self.persist(cx);
+        #[cfg(windows)]
+        if let Some(reference) = removed.password_ref.as_deref() {
+            if let Err(error) = platform::credentials::remove(reference) {
+                return self.set_notice(
+                    format!("节点已删除，旧凭据清理失败 / Credential cleanup failed: {error}"),
+                    cx,
+                );
+            }
+        }
+        if !saved_event {
             return;
         }
         self.set_notice(self.tr("代理节点已删除。", "Proxy removed."), cx);
@@ -737,7 +876,6 @@ impl RelayApp {
             action: self.rule_action,
             proxy_id,
         };
-        let old_rules = self.state.rules.clone();
         if let Some(existing) = self
             .state
             .rules
@@ -755,13 +893,6 @@ impl RelayApp {
             self.state.rules.insert(pos, rule);
         }
         normalize_rule_order(&mut self.state.rules);
-        if self.state.running {
-            if let Err(error) = self.router.apply_rules(&self.state.rules) {
-                self.state.rules = old_rules;
-                self.set_notice(format!("Rule was not saved: {error}"), cx);
-                return;
-            }
-        }
         self.state.stats.active_rules = self.state.rules.iter().filter(|rule| rule.enabled).count();
         self.record_event("RULE", "Routing rule saved", id);
         self.cancel_editor(cx);
@@ -778,16 +909,8 @@ impl RelayApp {
     }
 
     fn delete_rule(&mut self, id: String, cx: &mut Context<Self>) {
-        let previous = self.state.rules.clone();
         self.state.rules.retain(|rule| rule.id != id);
         normalize_rule_order(&mut self.state.rules);
-        if self.state.running {
-            if let Err(error) = self.router.apply_rules(&self.state.rules) {
-                self.state.rules = previous;
-                self.set_notice(format!("Rule was not removed: {error}"), cx);
-                return;
-            }
-        }
         self.state.stats.active_rules = self.state.rules.iter().filter(|rule| rule.enabled).count();
         self.record_event("RULE", "Routing rule removed", id);
         if !self.persist(cx) {
@@ -807,16 +930,8 @@ impl RelayApp {
         if id == model::DEFAULT_RULE || self.state.rules[next as usize].id == model::DEFAULT_RULE {
             return;
         }
-        let previous = self.state.rules.clone();
         self.state.rules.swap(index, next as usize);
         normalize_rule_order(&mut self.state.rules);
-        if self.state.running {
-            if let Err(error) = self.router.apply_rules(&self.state.rules) {
-                self.state.rules = previous;
-                self.set_notice(format!("Priority was not changed: {error}"), cx);
-                return;
-            }
-        }
         self.persist(cx);
         cx.notify();
     }
@@ -910,6 +1025,7 @@ impl RelayApp {
                 })
                 .and_then(|old| old.password_ref.clone());
         }
+        imported.prune_activity(SystemTime::now());
         if let Err(e) = self.profile_store.save(&imported) {
             return self.set_notice(format!("Import failed · {e}"), cx);
         }
@@ -960,6 +1076,7 @@ impl RelayApp {
     }
 
     fn persist(&mut self, cx: &mut Context<Self>) -> bool {
+        self.state.prune_activity(SystemTime::now());
         #[cfg(windows)]
         self.sync_tray();
         self.rule_engine.update(&self.state);
@@ -978,6 +1095,23 @@ impl RelayApp {
             return false;
         }
         true
+    }
+
+    fn change_system_endpoint(
+        &mut self,
+        endpoint: Option<&ProxyEndpoint>,
+    ) -> Result<(), platform::PlatformError> {
+        self.router.configure_proxy(endpoint)?;
+        if endpoint.is_none() {
+            self.state.running = false;
+            if let Err(error) = self.router.set_running(false) {
+                tracing::warn!(%error, "could not mark WinINet proxy as stopped");
+            }
+            if let Err(error) = self.router.uninstall() {
+                tracing::warn!(%error, "could not uninstall stopped router");
+            }
+        }
+        Ok(())
     }
 
     fn toggle_running(&mut self, cx: &mut Context<Self>) {
@@ -1011,8 +1145,7 @@ impl RelayApp {
             let result = self.router.install().and_then(|_| {
                 installed = true;
                 self.router
-                    .apply_rules(&self.state.rules)
-                    .and_then(|_| self.router.configure_proxy(endpoint.as_ref()))
+                    .configure_proxy(endpoint.as_ref())
                     .and_then(|_| self.router.set_running(true))
             });
             if let Err(error) = result {
@@ -1025,15 +1158,10 @@ impl RelayApp {
                 return;
             }
         } else {
-            if let Err(error) = self.router.configure_proxy(None) {
+            if let Err(error) = self.change_system_endpoint(None) {
                 tracing::warn!(%error, "failed to restore system proxy");
                 self.set_notice(format!("Could not restore system proxy: {error}"), cx);
                 return;
-            }
-            let service_result = self.router.set_running(false);
-            let uninstall_result = self.router.uninstall();
-            if let Err(error) = service_result.or(uninstall_result) {
-                tracing::warn!(%error, "system proxy restored but service shutdown reported an error");
             }
         }
         self.state.running = next;
@@ -1219,7 +1347,7 @@ impl RelayApp {
             && previous.iter().find(|p| p.enabled).map(|p| &p.id)
                 != endpoint.as_ref().map(|p| &p.id)
         {
-            if let Err(error) = self.router.configure_proxy(endpoint.as_ref()) {
+            if let Err(error) = self.change_system_endpoint(endpoint.as_ref()) {
                 self.state.proxies = previous;
                 self.set_notice(format!("Proxy selection failed: {error}"), cx);
                 return;
@@ -1250,14 +1378,6 @@ impl RelayApp {
         let previous = self.state.rules[index].enabled;
         self.state.rules[index].enabled = !previous;
 
-        if self.state.running {
-            if let Err(error) = self.router.apply_rules(&self.state.rules) {
-                self.state.rules[index].enabled = previous;
-                tracing::warn!(%error, "failed to apply updated rules");
-                return;
-            }
-        }
-
         self.state.stats.active_rules = self.state.rules.iter().filter(|rule| rule.enabled).count();
         self.persist(cx);
         cx.notify();
@@ -1274,9 +1394,6 @@ impl RelayApp {
             SettingToggle::ResolveHostnamesRemotely => {
                 self.state.settings.resolve_hostnames_remotely =
                     !self.state.settings.resolve_hostnames_remotely;
-            }
-            SettingToggle::AllowLoopback => {
-                self.state.settings.allow_loopback = !self.state.settings.allow_loopback;
             }
             SettingToggle::StartWithWindows => {
                 let enabled = !self.state.settings.start_with_windows;
@@ -1306,9 +1423,17 @@ impl RelayApp {
     }
 
     fn cycle_dns_mode(&mut self, cx: &mut Context<Self>) {
-        self.state.settings.dns_mode = match &self.state.settings.dns_mode {
+        let settings = &mut self.state.settings;
+        settings.dns_mode = match &mut settings.dns_mode {
             DnsMode::System => DnsMode::Remote,
-            DnsMode::Remote | DnsMode::Custom { .. } => DnsMode::System,
+            DnsMode::Remote if !settings.saved_dns_servers.is_empty() => DnsMode::Custom {
+                servers: std::mem::take(&mut settings.saved_dns_servers),
+            },
+            DnsMode::Remote => DnsMode::System,
+            DnsMode::Custom { servers } => {
+                settings.saved_dns_servers = std::mem::take(servers);
+                DnsMode::System
+            }
         };
         self.persist(cx);
         cx.notify();
@@ -1426,14 +1551,7 @@ impl RelayApp {
             })
     }
 
-    fn settings_toggle_row(
-        &self,
-        title: &'static str,
-        detail: &'static str,
-        enabled: bool,
-        setting: SettingToggle,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn settings_row(&self, title: &'static str, detail: &'static str) -> gpui::Stateful<gpui::Div> {
         div()
             .id(title)
             .w_full()
@@ -1465,15 +1583,30 @@ impl RelayApp {
                             .child(detail),
                     ),
             )
-            .child(self.toggle_switch(enabled, cx, move |this, _, _, cx| {
-                this.toggle_setting(setting, cx)
-            }))
+    }
+
+    fn settings_toggle_row(
+        &self,
+        title: &'static str,
+        detail: &'static str,
+        enabled: bool,
+        setting: SettingToggle,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.settings_row(title, detail).child(self.toggle_switch(
+            enabled,
+            cx,
+            move |this, _, _, cx| this.toggle_setting(setting, cx),
+        ))
     }
 
     fn tunnel_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is_zh = self.state.settings.locale == Locale::ZhCn;
         let active = self.tunnel.is_active();
-        let endpoint = self.state.proxies.iter().find(|proxy| proxy.enabled);
+        let endpoint = self
+            .tunnel
+            .endpoint()
+            .or_else(|| self.state.proxies.iter().find(|proxy| proxy.enabled));
         let endpoint_summary = endpoint
             .map(|proxy| {
                 format!(
@@ -1505,9 +1638,9 @@ impl RelayApp {
                 ))
                 .child(div().text_size(px(12.0)).text_color(self.theme.muted).child(
                     if is_zh {
-                        "这会修改系统路由，并将 IPv4 TCP、UDP 与 DNS 流量导向当前 SOCKS5 节点。只在可回滚的隔离 VM 中继续；停止按钮会请求恢复原网络设置。"
+                        "将为有默认路由的 IPv4、IPv6 网络添加临时路由。局域网等更具体的路由仍可能直连。请在有快照的隔离虚拟机中测试，并用停止按钮退出。"
                     } else {
-                        "This changes system routes and directs IPv4 TCP, UDP, and DNS through the selected SOCKS5 node. Continue only in a disposable VM; Stop requests restoration of the original network settings."
+                        "Adds temporary routes for each active default network (IPv4 or IPv6). More specific routes such as LANs can stay direct. Test in a disposable VM and use Stop to exit."
                     },
                 ))
                 .child(div().flex().gap(px(8.0))
@@ -1556,15 +1689,15 @@ impl RelayApp {
                 .child(div().text_size(px(16.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(self.theme.text)
                     .child(if is_zh { "全局流量隧道" } else { "Global traffic tunnel" }))
                 .child(div().text_size(px(12.0)).text_color(self.theme.muted).child(if is_zh {
-                    "通过 Wintun 与 tun2proxy 接管系统 IPv4 TCP/UDP；DNS 按当前 DNS 模式处理。"
+                    "通过单个 SOCKS5 节点转发 TCP 和 UDP。按启动时的默认路由接管 IPv4 和 IPv6，DNS 使用所选模式。"
                 } else {
-                    "Uses Wintun and tun2proxy for system IPv4 TCP/UDP; DNS follows the selected DNS mode."
+                    "One SOCKS5 node forwards TCP and UDP for IPv4 and IPv6 networks with a default route at startup. DNS uses the selected mode."
                 }))
                 .child(div().mt(px(4.0)).p(px(10.0)).rounded(px(7.0)).bg(self.theme.canvas).text_size(px(12.0)).text_color(self.theme.warning)
                     .child(if is_zh {
-                        "需要管理员权限与同目录 wintun.dll。当前仅接管 IPv4（IPv6 可能直连）；UDP 要求 SOCKS5 服务端支持 UDP ASSOCIATE；此模式暂不执行规则页分流。"
+                        "需要管理员权限及同目录下的 wintun.dll。UDP 需要节点支持 UDP ASSOCIATE。如需按进程、域名或端口分流，请使用规则分流模式。"
                     } else {
-                        "Requires administrator rights and wintun.dll beside RelayN. Only IPv4 is captured (IPv6 may go direct); UDP requires SOCKS5 UDP ASSOCIATE; routing rules are not applied yet."
+                        "Requires administrator rights and wintun.dll beside RelayN. UDP needs SOCKS5 UDP ASSOCIATE. Use rule routing for process, domain or port rules."
                     })))
             .child(div().w_full().p(px(14.0)).rounded(px(9.0)).flex().items_center().gap(px(12.0)).bg(self.theme.panel)
                 .child(div().flex_1().flex().flex_col().gap(px(4.0))
@@ -1714,9 +1847,9 @@ impl RelayApp {
                     .text_size(px(12.0))
                     .text_color(self.theme.muted)
                     .child(if is_zh {
-                        "系统代理模式不会接管 DNS；全局隧道按 DNS 模式处理查询。回环偏好仍只保存在配置中，尚未应用到流量。"
+                        "系统代理模式不会接管 DNS；全局隧道按所选 DNS 模式处理查询。"
                     } else {
-                        "System Proxy mode does not intercept DNS; the global tunnel applies the selected DNS mode. Loopback preference is saved but not yet applied to traffic."
+                        "System Proxy leaves DNS to the application. The global tunnel uses the selected DNS mode."
                     }),
             )
             .child(
@@ -1753,6 +1886,41 @@ impl RelayApp {
                     )
                     .child(self.action_chip(format!("{dns_mode}  ⇄"),false,cx,|this,_,_,cx|this.cycle_dns_mode(cx))),
             )
+            .child(
+                div()
+                    .w_full()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .bg(self.theme.canvas)
+                    .border_1()
+                    .border_color(self.theme.border)
+                    .child(self.text_field(
+                        self.tr(
+                            "自定义 DNS（分号或逗号分隔）",
+                            "Custom DNS (separate with semicolons or commas)",
+                        ),
+                        EditField::DnsServers,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(self.theme.muted)
+                            .child(self.tr(
+                                "支持 IPv4 和 IPv6。保存后可通过 DNS 模式切换到自定义解析。",
+                                "IPv4 and IPv6 are supported. Save these resolvers, then select Custom DNS in DNS mode.",
+                            )),
+                    )
+                    .child(div().flex().justify_end().child(self.action_chip(
+                        self.tr("保存解析器", "Save resolvers").into(),
+                        true,
+                        cx,
+                        |this, _, _, cx| this.save_custom_dns(cx),
+                    )))
+            )
             .child(self.settings_toggle_row(
                 if is_zh {
                     "远程解析偏好"
@@ -1768,20 +1936,10 @@ impl RelayApp {
                 SettingToggle::ResolveHostnamesRemotely,
                 cx,
             ))
-            .child(self.settings_toggle_row(
-                if is_zh {
-                    "允许回环连接"
-                } else {
-                    "Allow loopback"
-                },
-                if is_zh {
-                    "允许本机服务直接访问 127.0.0.1"
-                } else {
-                    "Allow local services to reach 127.0.0.1 directly"
-                },
-                self.state.settings.allow_loopback,
-                SettingToggle::AllowLoopback,
-                cx,
+            .child(self.settings_row(
+                self.tr("回环连接", "Loopback connections"),
+                self.tr("规则分流期间，127.0.0.1 和 ::1 由 Windows 本地路由处理。",
+                        "During rule routing, Windows routes 127.0.0.1 and ::1 locally."),
             ))
             .child(self.settings_toggle_row(
                 if is_zh {
@@ -1886,7 +2044,7 @@ impl Drop for RelayApp {
     fn drop(&mut self) {
         if self.state.running {
             if let Err(error) = self.router.set_running(false) {
-                tracing::warn!(%error, "could not stop routing service during shutdown");
+                tracing::warn!(%error, "could not stop WinINet proxy during shutdown");
             }
             if let Err(error) = self.router.uninstall() {
                 tracing::error!(%error, "could not restore WinINet proxy state during shutdown");
@@ -2080,6 +2238,21 @@ fn next_id(prefix: &str) -> String {
     format!("{prefix}-{millis}")
 }
 
+#[cfg(windows)]
+fn rollback_pending_credential(
+    pending: &mut Option<(String, Option<core::proxy_service::ProxyCredentials>)>,
+) -> Option<String> {
+    use crate::core::proxy_service::ProxyCredentials;
+    let (reference, previous) = pending.take()?;
+    let result = match previous {
+        Some(ProxyCredentials { username, password }) => {
+            platform::credentials::save(&reference, &username, &password)
+        }
+        None => platform::credentials::remove(&reference),
+    };
+    result.err().map(|error| error.to_string())
+}
+
 fn parse_ports(value: &str) -> Result<Vec<PortRange>, String> {
     let mut result = Vec::new();
     for token in value
@@ -2132,25 +2305,33 @@ fn routing_service_ready(timeout: Duration) -> bool {
     false
 }
 
-fn start_bundled_service() -> (Option<Child>, bool) {
+fn reconcile_system_proxy(
+    state: &mut AppState,
+    recovery: Result<(), platform::PlatformError>,
+) -> Option<String> {
+    // A failed restore keeps Stop available so the user can retry it.
+    state.running = recovery.is_err();
+    recovery
+        .err()
+        .map(|e| format!("系统代理恢复失败 / Could not restore system proxy: {e}"))
+}
+
+fn start_bundled_service() -> Option<Child> {
     #[cfg(windows)]
     {
         let current = match std::env::current_exe() {
             Ok(current) => current,
             Err(error) => {
                 tracing::warn!(%error, "could not locate RelayN executable");
-                return (None, false);
+                return None;
             }
         };
         let service_path = current.with_file_name("relay-service.exe");
         if !service_path.exists() {
-            return (None, false);
+            return None;
         }
         if routing_service_ready(Duration::from_millis(250)) {
-            return (None, true);
-        }
-        if let Err(error) = platform::windows::recover_stale_system_proxy_snapshot() {
-            tracing::warn!(%error, "could not recover stale WinINet proxy state");
+            return None;
         }
         match std::process::Command::new(service_path)
             .creation_flags(0x08000000)
@@ -2158,21 +2339,21 @@ fn start_bundled_service() -> (Option<Child>, bool) {
         {
             Ok(mut child) => {
                 if routing_service_ready(Duration::from_secs(3)) {
-                    (Some(child), true)
+                    Some(child)
                 } else {
                     let _ = child.kill();
                     let _ = child.wait();
-                    (None, false)
+                    None
                 }
             }
             Err(error) => {
                 tracing::warn!(%error, "could not start bundled routing service");
-                (None, false)
+                None
             }
         }
     }
     #[cfg(not(windows))]
     {
-        (None, false)
+        None
     }
 }

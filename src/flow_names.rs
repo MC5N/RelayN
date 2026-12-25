@@ -7,8 +7,16 @@ use tokio::time::{timeout_at, Instant};
 const PREFIX_LIMIT: usize = 24 * 1024;
 const STARTUP_WAIT: Duration = Duration::from_millis(300);
 
-pub async fn sniff<S: AsyncRead + Unpin>(stream: &mut S) -> (Option<String>, Vec<u8>) {
-    let deadline = Instant::now() + STARTUP_WAIT;
+pub async fn sniff<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    for_rule: bool,
+) -> (Option<String>, Vec<u8>) {
+    let deadline = Instant::now()
+        + if for_rule {
+            Duration::from_secs(2)
+        } else {
+            STARTUP_WAIT
+        };
     let mut prefix = Vec::new();
     let mut next_inspection = 1;
     let mut header_scan = 0;
@@ -49,7 +57,7 @@ pub async fn sniff<S: AsyncRead + Unpin>(stream: &mut S) -> (Option<String>, Vec
     (None, prefix)
 }
 
-fn dns_name(raw: &[u8]) -> Option<String> {
+pub(crate) fn dns_name(raw: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(raw).ok()?;
     let text = text.strip_suffix('.').unwrap_or(text);
     if text.is_empty() || text.len() > 253 || text.parse::<std::net::IpAddr>().is_ok() {
@@ -212,17 +220,17 @@ mod tests {
     #[tokio::test]
     async fn http_name_with_port_and_opaque_body_is_replayed() {
         let bytes = b"GET / HTTP/1.1\r\nX-Test: \xff\r\nhOsT: Example.TEST.:80\r\n\r\n\xffbody";
-        let (name, replay) = sniff(&mut &bytes[..]).await;
+        let (name, replay) = sniff(&mut &bytes[..], false).await;
         assert_eq!(name.as_deref(), Some("example.test"));
         assert_eq!(replay, bytes);
         let duplicate = b"GET / HTTP/1.1\r\nHost: one.test\r\nHost: two.test\r\n\r\n";
-        assert_eq!(sniff(&mut &duplicate[..]).await.0, None);
+        assert_eq!(sniff(&mut &duplicate[..], false).await.0, None);
     }
 
     #[tokio::test]
     async fn reads_visible_name_across_multiple_tls_records() {
         let bytes = hello_records();
-        let (name, replay) = sniff(&mut bytes.as_slice()).await;
+        let (name, replay) = sniff(&mut bytes.as_slice(), false).await;
         assert_eq!(name.as_deref(), Some("api.example.test"));
         assert_eq!(replay, bytes);
     }
@@ -232,6 +240,6 @@ mod tests {
         let (mut client, mut relay) = tokio::io::duplex(256);
         let partial = [22, 3, 3, 0, 100, 1, 0];
         client.write_all(&partial).await.unwrap();
-        assert_eq!(sniff(&mut relay).await, (None, partial.to_vec()));
+        assert_eq!(sniff(&mut relay, false).await, (None, partial.to_vec()));
     }
 }

@@ -27,9 +27,12 @@ pub fn save(reference: &str, username: &str, password: &str) -> windows::core::R
     unsafe { CredWriteW(&credential, 0) }
 }
 
-pub fn remove(reference: &str) {
+pub fn remove(reference: &str) -> windows::core::Result<()> {
     let target = wide(reference);
-    let _ = unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) };
+    match unsafe { CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None) } {
+        Err(e) if e.code() == windows::Win32::Foundation::ERROR_NOT_FOUND.to_hresult() => Ok(()),
+        result => result,
+    }
 }
 
 pub struct WindowsCredentialProvider;
@@ -52,7 +55,11 @@ impl CredentialProvider for WindowsCredentialProvider {
             std::slice::from_raw_parts(record.CredentialBlob, record.CredentialBlobSize as usize)
         };
         let result = ProxyCredentials {
-            username: String::new(),
+            username: if record.UserName.0.is_null() {
+                String::new()
+            } else {
+                unsafe { PCWSTR(record.UserName.0).to_string() }.unwrap_or_default()
+            },
             password: String::from_utf8_lossy(password).into_owned(),
         };
         unsafe { CredFree(credential.cast()) };

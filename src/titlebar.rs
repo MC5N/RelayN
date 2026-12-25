@@ -4,13 +4,14 @@ use crate::desktop::Menu;
 use gpui::{point, Div, WindowControlArea};
 use std::sync::LazyLock;
 
-pub(super) const TITLE: &str = "RelayN — Default";
+pub(super) const TITLE: &str = "RelayN";
 pub(super) const HEIGHT: f32 = if cfg!(windows) { 34. } else { 0. };
+const BRAND_WIDTH: f32 = 80.;
 const CAPTION_BUTTON: f32 = 46.;
 const PICKER: f32 = 104.;
 const DIVIDER: f32 = 13.;
 
-static LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+pub(super) static LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
     Arc::new(gpui::Image::from_bytes(
         gpui::ImageFormat::SVG,
         include_bytes!("icons/relayn.svg").to_vec(),
@@ -36,11 +37,6 @@ pub(super) fn button_right(width: f32, menu: Menu) -> f32 {
     width - CAPTION_BUTTON * 3. - DIVIDER - if menu == Menu::Appearance { PICKER } else { 0. }
 }
 
-pub(super) fn over_button(width: f32, menu: Menu, pos: gpui::Point<gpui::Pixels>) -> bool {
-    let right = button_right(width, menu);
-    pos.y < px(HEIGHT) && (px(right - PICKER)..px(right)).contains(&pos.x)
-}
-
 impl RelayApp {
     pub(super) fn theme_name(&self, mode: ThemeMode) -> &'static str {
         match mode {
@@ -52,6 +48,13 @@ impl RelayApp {
 
     pub(super) fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let settings = &self.state.settings;
+        let divider = || {
+            div()
+                .w(px(DIVIDER))
+                .flex()
+                .justify_center()
+                .child(div().w(px(1.)).h(px(16.)).bg(self.theme.control_border))
+        };
         let mut bar = div()
             .flex()
             .items_center()
@@ -63,7 +66,8 @@ impl RelayApp {
             .child(
                 div()
                     .flex()
-                    .flex_1()
+                    .w(px(BRAND_WIDTH))
+                    .flex_shrink_0()
                     .items_center()
                     .h_full()
                     .pl(px(10.))
@@ -71,6 +75,15 @@ impl RelayApp {
                     .window_control_area(WindowControlArea::Drag)
                     .child(gpui::img(LOGO.clone()).size(px(17.)))
                     .child(TITLE),
+            )
+            .child(divider())
+            .child(self.menubar(BRAND_WIDTH + DIVIDER, HEIGHT, cx))
+            // Keep interactive menus outside the native caption drag regions.
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
             );
         for (menu, label, icon, hint) in [
             (
@@ -89,62 +102,26 @@ impl RelayApp {
             let pos = point(px(0.), px(HEIGHT));
             let open = self.desk.menu.is_some_and(|(current, _)| current == menu);
             bar = bar.child(
-                div()
-                    .id(format!("title-{menu:?}"))
-                    .w(px(PICKER))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
+                self.menu_button(menu, PICKER, pos, cx)
+                    .gap(px(6.))
+                    .child(
+                        gpui::svg()
+                            .data(icon)
+                            .size(px(15.))
+                            .text_color(self.theme.text),
+                    )
+                    .child(label)
                     .child(
                         div()
-                            .id("picker-face")
-                            .w_full()
-                            .h(px(27.))
-                            .flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.))
-                            .when(open, |el| el.bg(self.theme.selected))
-                            .hover(|s| s.bg(self.theme.hover))
-                            .active(|s| s.bg(self.theme.pressed))
-                            .child(
-                                gpui::svg()
-                                    .data(icon)
-                                    .size(px(15.))
-                                    .text_color(self.theme.text),
-                            )
-                            .child(label)
-                            .child(
-                                div()
-                                    .font_family("Segoe MDL2 Assets")
-                                    .text_size(px(9.))
-                                    .text_color(self.theme.muted)
-                                    .child("\u{e70d}"),
-                            ),
+                            .font_family("Segoe MDL2 Assets")
+                            .text_size(px(9.))
+                            .text_color(self.theme.muted)
+                            .child("\u{e70d}"),
                     )
-                    .when(!open, |v| v.tooltip(self.tip(hint)))
-                    .on_hover(cx.listener(move |app, over: &bool, _, cx| {
-                        app.hover_menu(menu, pos, false, *over, cx);
-                    }))
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.dismiss_menus();
-                        if !open {
-                            app.desk.menu = Some((menu, pos));
-                            app.desk.hovered_menu = Some((menu, false));
-                        }
-                        cx.notify();
-                    })),
+                    .when(!open, |v| v.tooltip(self.tip(hint))),
             );
         }
-        bar = bar.child(
-            div()
-                .w(px(DIVIDER))
-                .flex()
-                .justify_center()
-                .child(div().w(px(1.)).h(px(16.)).bg(self.theme.control_border)),
-        );
+        bar = bar.child(divider());
         let maximized = window.is_maximized();
         // GPUI maps these areas to HTMINBUTTON, HTMAXBUTTON and HTCLOSE.
         // Let Windows handle the press, snap flyout, and WM_CLOSE (including tray policy).

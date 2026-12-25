@@ -47,7 +47,7 @@ pub fn decide(rules: &[RouteRule], meta: ConnectionMeta<'_>) -> Decision {
     Decision::Direct
 }
 
-fn patterns(value: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn patterns(value: &str) -> impl Iterator<Item = &str> {
     value
         .split([';', '；'])
         .map(|s| s.trim().trim_matches('"'))
@@ -119,18 +119,20 @@ pub(crate) fn matches_port(ranges: &[crate::model::PortRange], port: u16) -> boo
 }
 
 fn wildcard(pattern: &str, value: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    let value = value.to_ascii_lowercase();
-    wildcard_bytes(pattern.as_bytes(), value.as_bytes())
-}
-
-fn wildcard_bytes(pattern: &[u8], value: &[u8]) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return pattern.eq_ignore_ascii_case(value);
+    }
+    let pattern: Vec<char> = pattern.chars().collect();
+    let value: Vec<char> = value.chars().collect();
     let (mut p, mut v, mut star, mut mark) = (0, 0, None, 0usize);
     while v < value.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == value[v]) {
+        if p < pattern.len()
+            && pattern[p] != '*'
+            && (pattern[p] == '?' || pattern[p].eq_ignore_ascii_case(&value[v]))
+        {
             p += 1;
             v += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+        } else if p < pattern.len() && pattern[p] == '*' {
             star = Some(p);
             p += 1;
             mark = v;
@@ -142,7 +144,7 @@ fn wildcard_bytes(pattern: &[u8], value: &[u8]) -> bool {
             return false;
         }
     }
-    while p < pattern.len() && pattern[p] == b'*' {
+    while p < pattern.len() && pattern[p] == '*' {
         p += 1;
     }
     p == pattern.len()
@@ -168,6 +170,17 @@ mod tests {
             action,
             proxy_id: proxy.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn wildcard_matches_one_unicode_scalar_per_question_mark() {
+        let pattern = Some("客户端?.exe");
+        for name in ["客户端A.exe", "客户端甲.EXE", "客户端😀.exe"] {
+            assert!(matches_process(pattern, name, None));
+        }
+        assert!(!matches_process(pattern, "客户端甲乙.exe", None));
+        assert!(matches_process(Some("*客?端*.exe"), "旧客户端甲.exe", None));
+        assert!(!matches_process(Some("??.exe"), "甲.exe", None));
     }
 
     #[test]

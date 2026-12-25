@@ -5,7 +5,7 @@ use crate::{
     model::{ProxyEndpoint, RouteRule},
 };
 
-pub const IPC_VERSION: u16 = 1;
+pub const IPC_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Envelope<T> {

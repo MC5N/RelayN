@@ -13,30 +13,35 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+            CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ,
+            GENERIC_WRITE, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
-            CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_CREATION_DISPOSITION,
-            FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_MODE,
-            OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+            CreateFileW, ReadFile, WriteFile, FILE_CREATION_DISPOSITION,
+            FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE, OPEN_EXISTING,
+            PIPE_ACCESS_DUPLEX,
         },
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW,
             PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
         },
+        System::Threading::{CreateEventW, WaitForSingleObject, INFINITE},
+        System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
     },
 };
 
 use crate::core::ipc::{Command, Envelope, Reply, IPC_VERSION};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\relay-routing-v1";
+pub const PIPE_NAME: &str = r"\\.\pipe\relay-routing-v2";
 #[cfg(not(test))]
-const PIPE_NAME_W: PCWSTR = w!(r"\\.\pipe\relay-routing-v1");
+const PIPE_NAME_W: PCWSTR = w!(r"\\.\pipe\relay-routing-v2");
 // Never bind or send test requests to a running RelayN service.
 #[cfg(test)]
-const PIPE_NAME_W: PCWSTR = w!(r"\\.\pipe\relay-routing-test-v1");
+const PIPE_NAME_W: PCWSTR = w!(r"\\.\pipe\relay-routing-test-v2");
 const MAX_FRAME_SIZE: u32 = 1024 * 1024;
 const BUFFER_SIZE: u32 = 64 * 1024;
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const REPLY_ACK: u8 = 0xA5;
 
 fn io_other(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::Other, message.to_string())
@@ -78,7 +83,7 @@ impl NamedPipeServer {
         let handle = unsafe {
             CreateNamedPipeW(
                 PIPE_NAME_W,
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 1,
                 BUFFER_SIZE,
@@ -101,16 +106,11 @@ impl NamedPipeServer {
     where
         F: FnOnce(Command) -> Reply,
     {
-        let connect_result = unsafe { ConnectNamedPipe(self.handle.raw(), None) };
-        if let Err(error) = connect_result {
-            let code = unsafe { GetLastError() };
-            if code != ERROR_PIPE_CONNECTED {
-                return Err(io_other(format!("ConnectNamedPipe failed: {error}")));
-            }
-        }
+        connect_named_pipe(self.handle.raw())?;
 
-        let mut result = (|| {
-            let request: Envelope<Command> = read_message(self.handle.raw())?;
+        let result = (|| {
+            let request: Envelope<Command> =
+                read_message_until(self.handle.raw(), deadline_after(IPC_IO_TIMEOUT))?;
             let reply = if request.version != IPC_VERSION {
                 Reply::Error {
                     message: format!("unsupported IPC version {}", request.version),
@@ -123,13 +123,17 @@ impl NamedPipeServer {
                 request_id: request.request_id,
                 body: reply,
             };
-            write_message(self.handle.raw(), &response)
+            write_message_until(self.handle.raw(), &response, deadline_after(IPC_IO_TIMEOUT))?;
+            let mut ack = [0];
+            read_exact_until(self.handle.raw(), &mut ack, deadline_after(IPC_IO_TIMEOUT))?;
+            if ack[0] != REPLY_ACK {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid named-pipe response acknowledgement",
+                ));
+            }
+            Ok(())
         })();
-
-        if result.is_ok() {
-            result = unsafe { FlushFileBuffers(self.handle.raw()) }
-                .map_err(|error| io_other(format!("FlushFileBuffers failed: {error}")));
-        }
 
         let _ = unsafe { DisconnectNamedPipe(self.handle.raw()) };
         result
@@ -170,7 +174,7 @@ impl NamedPipeClient {
                 FILE_SHARE_MODE(0),
                 None,
                 FILE_CREATION_DISPOSITION(OPEN_EXISTING.0),
-                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_FLAG_OVERLAPPED,
                 None,
             )
         }
@@ -182,26 +186,40 @@ impl NamedPipeClient {
     }
 
     pub fn request(&self, request_id: impl Into<String>, command: Command) -> io::Result<Reply> {
+        self.request_with_timeout(request_id, command, IPC_IO_TIMEOUT)
+    }
+
+    fn request_with_timeout(
+        &self,
+        request_id: impl Into<String>,
+        command: Command,
+        timeout: Duration,
+    ) -> io::Result<Reply> {
+        let deadline = deadline_after(timeout);
         let request = Envelope {
             version: IPC_VERSION,
             request_id: request_id.into(),
             body: command,
         };
-        write_message(self.handle.raw(), &request)?;
-        let response: Envelope<Reply> = read_message(self.handle.raw())?;
+        write_message_until(self.handle.raw(), &request, deadline)?;
+        let response: Envelope<Reply> = read_message_until(self.handle.raw(), deadline)?;
         if response.version != IPC_VERSION {
             return Err(io_other(format!(
                 "unsupported IPC version {}",
                 response.version
             )));
         }
+        write_all_until(self.handle.raw(), &[REPLY_ACK], deadline)?;
         Ok(response.body)
     }
 }
 
-fn read_message<T: serde::de::DeserializeOwned>(handle: HANDLE) -> io::Result<T> {
+fn read_message_until<T: serde::de::DeserializeOwned>(
+    handle: HANDLE,
+    deadline: Instant,
+) -> io::Result<T> {
     let mut length = [0u8; 4];
-    read_exact(handle, &mut length)?;
+    read_exact_until(handle, &mut length, deadline)?;
     let length = u32::from_le_bytes(length);
     if length == 0 || length > MAX_FRAME_SIZE {
         return Err(io::Error::new(
@@ -210,29 +228,29 @@ fn read_message<T: serde::de::DeserializeOwned>(handle: HANDLE) -> io::Result<T>
         ));
     }
     let mut payload = vec![0u8; length as usize];
-    read_exact(handle, &mut payload)?;
+    read_exact_until(handle, &mut payload, deadline)?;
     serde_json::from_slice(&payload).map_err(|error| io_other(format!("invalid IPC JSON: {error}")))
 }
 
-fn write_message<T: serde::Serialize>(handle: HANDLE, message: &T) -> io::Result<()> {
+fn write_message_until<T: serde::Serialize>(
+    handle: HANDLE,
+    message: &T,
+    deadline: Instant,
+) -> io::Result<()> {
     let payload = serde_json::to_vec(message)
         .map_err(|error| io_other(format!("IPC JSON encode failed: {error}")))?;
     let length = u32::try_from(payload.len()).map_err(|_| io_other("IPC frame is too large"))?;
     if length == 0 || length > MAX_FRAME_SIZE {
         return Err(io_other("IPC frame is outside the accepted size range"));
     }
-    write_all(handle, &length.to_le_bytes())?;
-    write_all(handle, &payload)
+    write_all_until(handle, &length.to_le_bytes(), deadline)?;
+    write_all_until(handle, &payload, deadline)
 }
 
-fn read_exact(handle: HANDLE, buffer: &mut [u8]) -> io::Result<()> {
+fn read_exact_until(handle: HANDLE, buffer: &mut [u8], deadline: Instant) -> io::Result<()> {
     let mut offset = 0;
     while offset < buffer.len() {
-        let mut read = 0u32;
-        unsafe {
-            ReadFile(handle, Some(&mut buffer[offset..]), Some(&mut read), None)
-                .map_err(|error| io_other(format!("ReadFile failed: {error}")))?;
-        }
+        let read = overlapped_read(handle, &mut buffer[offset..], deadline)?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -244,14 +262,10 @@ fn read_exact(handle: HANDLE, buffer: &mut [u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_all(handle: HANDLE, buffer: &[u8]) -> io::Result<()> {
+fn write_all_until(handle: HANDLE, buffer: &[u8], deadline: Instant) -> io::Result<()> {
     let mut offset = 0;
     while offset < buffer.len() {
-        let mut written = 0u32;
-        unsafe {
-            WriteFile(handle, Some(&buffer[offset..]), Some(&mut written), None)
-                .map_err(|error| io_other(format!("WriteFile failed: {error}")))?;
-        }
+        let written = overlapped_write(handle, &buffer[offset..], deadline)?;
         if written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -263,19 +277,133 @@ fn write_all(handle: HANDLE, buffer: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 60 * 60))
+}
+
+fn remaining_ms(deadline: Instant) -> io::Result<u32> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "named-pipe operation timed out",
+        ));
+    }
+    Ok(remaining.as_millis().clamp(1, u32::MAX as u128) as u32)
+}
+
+fn create_io_event() -> io::Result<PipeHandle> {
+    let event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|error| io_other(format!("CreateEventW failed: {error}")))?;
+    PipeHandle::new(event)
+}
+
+fn wait_for_overlapped(
+    handle: HANDLE,
+    event: HANDLE,
+    overlapped: &OVERLAPPED,
+    deadline: Option<Instant>,
+) -> io::Result<u32> {
+    let timeout = match deadline {
+        Some(deadline) => remaining_ms(deadline)?,
+        None => INFINITE,
+    };
+    let wait = unsafe { WaitForSingleObject(event, timeout) };
+    if wait == WAIT_TIMEOUT {
+        let _ = unsafe { CancelIoEx(handle, Some(overlapped)) };
+        let _ = unsafe { WaitForSingleObject(event, INFINITE) };
+        let mut ignored = 0;
+        let _ = unsafe { GetOverlappedResult(handle, overlapped, &mut ignored, false) };
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "named-pipe operation timed out",
+        ));
+    }
+    if wait != WAIT_OBJECT_0 {
+        return Err(last_error("WaitForSingleObject failed"));
+    }
+    let mut transferred = 0;
+    unsafe { GetOverlappedResult(handle, overlapped, &mut transferred, false) }
+        .map_err(|error| io_other(format!("GetOverlappedResult failed: {error}")))?;
+    Ok(transferred)
+}
+
+fn overlapped_read(handle: HANDLE, buffer: &mut [u8], deadline: Instant) -> io::Result<u32> {
+    let event = create_io_event()?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: event.raw(),
+        ..Default::default()
+    };
+    let result = unsafe { ReadFile(handle, Some(buffer), None, Some(&mut overlapped)) };
+    match result {
+        Ok(()) => {
+            let mut transferred = 0;
+            unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) }
+                .map_err(|error| io_other(format!("ReadFile completion failed: {error}")))?;
+            Ok(transferred)
+        }
+        Err(_error) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+            wait_for_overlapped(handle, event.raw(), &overlapped, Some(deadline))
+        }
+        Err(error) => Err(io_other(format!("ReadFile failed: {error}"))),
+    }
+}
+
+fn overlapped_write(handle: HANDLE, buffer: &[u8], deadline: Instant) -> io::Result<u32> {
+    let event = create_io_event()?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: event.raw(),
+        ..Default::default()
+    };
+    let result = unsafe { WriteFile(handle, Some(buffer), None, Some(&mut overlapped)) };
+    match result {
+        Ok(()) => {
+            let mut transferred = 0;
+            unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) }
+                .map_err(|error| io_other(format!("WriteFile completion failed: {error}")))?;
+            Ok(transferred)
+        }
+        Err(_error) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+            wait_for_overlapped(handle, event.raw(), &overlapped, Some(deadline))
+        }
+        Err(error) => Err(io_other(format!("WriteFile failed: {error}"))),
+    }
+}
+
+fn connect_named_pipe(handle: HANDLE) -> io::Result<()> {
+    let event = create_io_event()?;
+    let mut overlapped = OVERLAPPED {
+        hEvent: event.raw(),
+        ..Default::default()
+    };
+    match unsafe { ConnectNamedPipe(handle, Some(&mut overlapped)) } {
+        Ok(()) => Ok(()),
+        Err(_error) if unsafe { GetLastError() } == ERROR_PIPE_CONNECTED => Ok(()),
+        Err(_error) if unsafe { GetLastError() } == ERROR_IO_PENDING => {
+            wait_for_overlapped(handle, event.raw(), &overlapped, None).map(|_| ())
+        }
+        Err(error) => Err(io_other(format!("ConnectNamedPipe failed: {error}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread;
+    use std::{sync::Mutex, thread};
+
+    static PIPE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn pipe_name_is_local_and_versioned() {
         assert!(PIPE_NAME.starts_with(r"\\.\pipe\"));
-        assert!(PIPE_NAME.ends_with("-v1"));
+        assert!(PIPE_NAME.ends_with("-v2"));
     }
 
     #[test]
     fn named_pipe_round_trip_uses_real_transport() {
+        let _test_lock = PIPE_TEST_LOCK.lock().unwrap();
         let join = thread::spawn(move || -> io::Result<()> {
             let server = NamedPipeServer::bind().expect("bind named pipe");
             server.serve_once(|command| match command {
@@ -290,5 +418,24 @@ mod tests {
         server_result.expect("serve one request");
         let reply = reply.expect("request over named pipe");
         assert_eq!(reply, Reply::Pong);
+    }
+
+    #[test]
+    fn named_pipe_request_times_out_when_service_does_not_reply() {
+        let _test_lock = PIPE_TEST_LOCK.lock().unwrap();
+        let join = thread::spawn(move || -> io::Result<()> {
+            let server = NamedPipeServer::bind()?;
+            server.serve_once(|_| {
+                thread::sleep(Duration::from_millis(200));
+                Reply::Pong
+            })
+        });
+
+        let client = NamedPipeClient::connect(Duration::from_secs(2)).expect("connect named pipe");
+        let result =
+            client.request_with_timeout("pipe-timeout", Command::Ping, Duration::from_millis(50));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        drop(client);
+        let _ = join.join().expect("server thread");
     }
 }

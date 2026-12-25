@@ -1,6 +1,7 @@
 [package]
 name = "relay"
-version = "0.1.0"
+version = "0.1.5"
+authors = ["MC-5N"]
 edition = "2021"
 description = "Bilingual rule-based proxy routing client built with Rust and GPUI"
 license = "MIT"
@@ -22,7 +23,8 @@ unicode-segmentation = "1.14"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 # Mature TUN-to-proxy engine for full-system TCP, UDP and DNS forwarding.
 # Windows runtime requires the official Wintun DLL and administrator rights.
-tun2proxy = { version = "0.8.10", default-features = false, features = ["udpgw"] }
+# Local patch to 0.8.10 for custom DNS failover and Windows interface-bound egress.
+tun2proxy = { path = "vendor/tun2proxy", version = "=0.8.10", default-features = false, features = ["udpgw"] }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "net", "sync", "io-util"] }
 tokio-native-tls = "0.3"
@@ -31,10 +33,11 @@ gpui = { git = "https://github.com/zed-industries/gpui", rev = "bcff3921e02b3c5f
 gpui_platform = { package = "gpui_platform", git = "https://github.com/zed-industries/gpui", rev = "bcff3921e02b3c5f80e83195310d149c70c13af9", default-features = false, features = ["image"] }
 
 [target.'cfg(windows)'.dependencies]
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 raw-window-handle = "0.6"
 tun = { version = "0.8.17", features = ["async"] }
 ipstack = "1.1.1"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Graphics_Dwm", "Win32_Security", "Win32_System_Diagnostics_Etw", "Win32_System_LibraryLoader", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_Etw", "Win32_System_LibraryLoader", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
@@ -51,6 +54,9 @@ windows = { version = "0.62", features = [
 ] }
 
 
+
+[target.'cfg(windows)'.dev-dependencies]
+etherparse = "0.21"
 
 [features]
 ui-tests = ["gpui/test-support", "gpui_platform/headless-renderer", "gpui_platform/text-system"]

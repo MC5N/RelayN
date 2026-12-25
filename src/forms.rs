@@ -133,13 +133,15 @@ impl RelayApp {
                 .px(px(5.))
                 .truncate()
         };
+        const TABLE_RADIUS: f32 = 6.;
         let mut header = line()
+            .rounded_t(px(TABLE_RADIUS - 1.))
             .bg(self.theme.elevated)
             .font_weight(gpui::FontWeight::SEMIBOLD);
         for (i, (title, _)) in headers.iter().enumerate() {
             header = header.child(
                 cell(i)
-                    .border_r_1()
+                    .when(i + 1 < headers.len(), |cell| cell.border_r_1())
                     .border_color(self.theme.border)
                     .child(*title),
             );
@@ -262,7 +264,8 @@ impl RelayApp {
                     .flex()
                     .flex_col()
                     .h(px(307.))
-                    .rounded(px(6.))
+                    .rounded(px(TABLE_RADIUS))
+                    .pb(px(TABLE_RADIUS - 1.))
                     .overflow_hidden()
                     .border_1()
                     .border_color(self.theme.border)

@@ -1,8 +1,7 @@
 //! Windows platform integration.
 //!
-//! The user-mode adapter owns reversible WinINet system-proxy state and keeps a
-//! narrow boundary for the privileged interception service. Per-process traffic
-//! interception still belongs to a signed WFP callout or an equivalent service.
+//! The desktop owns reversible WinINet settings. RuleEngine independently
+//! handles per-process routing. IPC here is only used to stop the helper.
 
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf, sync::Mutex, time::Duration};
@@ -21,7 +20,7 @@ use windows::{
     },
 };
 
-use crate::model::{ProxyEndpoint, ProxyProtocol, RouteRule};
+use crate::model::{ProxyEndpoint, ProxyProtocol};
 
 use super::windows_ipc::NamedPipeClient;
 use super::{PlatformError, TrafficRouter};
@@ -77,18 +76,20 @@ impl WindowsSystemProxy {
         let prior_bypass = guard.as_ref().and_then(|snapshot| snapshot.bypass.clone());
         drop(guard);
 
-        let server = proxy_server_value(endpoint);
+        let server = proxy_server_value(endpoint)?;
         let bypass = prior_bypass.unwrap_or_else(|| "<local>".to_string());
         write_system_proxy(1, Some(&server), Some(&bypass))
     }
 
     fn restore(&self) -> Result<(), PlatformError> {
-        let snapshot = self
+        let mut guard = self
             .snapshot
             .lock()
-            .map_err(|error| PlatformError::Failed(error.to_string()))?
-            .clone()
-            .or(load_system_proxy_snapshot()?);
+            .map_err(|error| PlatformError::Failed(error.to_string()))?;
+        let snapshot = match guard.as_ref() {
+            Some(snapshot) => Some(snapshot.clone()),
+            None => load_system_proxy_snapshot()?,
+        };
         if let Some(snapshot) = snapshot {
             write_system_proxy(
                 snapshot.enabled,
@@ -96,6 +97,7 @@ impl WindowsSystemProxy {
                 snapshot.bypass.as_deref(),
             )?;
             clear_system_proxy_snapshot()?;
+            *guard = None;
         }
         Ok(())
     }
@@ -161,7 +163,6 @@ pub fn recover_stale_system_proxy_snapshot() -> Result<(), PlatformError> {
 pub struct WindowsTrafficRouter {
     installed: Mutex<bool>,
     running: Mutex<bool>,
-    rules: Mutex<Vec<RouteRule>>,
     system_proxy: WindowsSystemProxy,
 }
 
@@ -170,7 +171,6 @@ impl WindowsTrafficRouter {
         Self {
             installed: Mutex::new(false),
             running: Mutex::new(false),
-            rules: Mutex::new(Vec::new()),
             system_proxy: WindowsSystemProxy::default(),
         }
     }
@@ -254,31 +254,12 @@ impl TrafficRouter for WindowsTrafficRouter {
         if !running {
             self.set_system_proxy(None)?;
         }
-        Self::require_service_acceptance(
-            self.send_service_command(Command::SetRunning { running })?,
-        )?;
+        // WinINet is owned by this process. A service snapshot cannot commit
+        // or roll back a registry change.
         *self
             .running
             .lock()
             .map_err(|error| PlatformError::Failed(error.to_string()))? = running;
-        Ok(())
-    }
-
-    fn apply_rules(&self, rules: &[RouteRule]) -> Result<(), PlatformError> {
-        let installed = *self
-            .installed
-            .lock()
-            .map_err(|error| PlatformError::Failed(error.to_string()))?;
-        if !installed {
-            return Err(PlatformError::Failed("router is not installed".into()));
-        }
-        *self
-            .rules
-            .lock()
-            .map_err(|error| PlatformError::Failed(error.to_string()))? = rules.to_vec();
-        Self::require_service_acceptance(self.send_service_command(Command::ApplyRules {
-            rules: rules.to_vec(),
-        })?)?;
         Ok(())
     }
 
@@ -291,13 +272,113 @@ impl TrafficRouter for WindowsTrafficRouter {
     }
 }
 
-fn proxy_server_value(endpoint: &ProxyEndpoint) -> String {
-    let address = format!("{}:{}", endpoint.host, endpoint.port);
+fn proxy_server_value(endpoint: &ProxyEndpoint) -> Result<String, PlatformError> {
+    if endpoint.username.is_some() {
+        return Err(PlatformError::Failed(
+            "WinINet system proxy settings cannot forward saved proxy credentials. Use rule routing or the global tunnel for authenticated proxies.".into(),
+        ));
+    }
+    let unwrapped_host = endpoint
+        .host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&endpoint.host);
+    let host = if unwrapped_host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{unwrapped_host}]")
+    } else {
+        endpoint.host.clone()
+    };
+    let address = format!("{host}:{}", endpoint.port);
     match endpoint.protocol {
-        ProxyProtocol::Http | ProxyProtocol::Https => {
-            format!("http={address};https={address}")
+        ProxyProtocol::Http => Ok(format!("http={address};https={address}")),
+        ProxyProtocol::Https => Err(PlatformError::Failed(
+            "WinINet system proxy settings cannot configure TLS to an HTTPS proxy. Use rule routing or the global tunnel for this endpoint.".into(),
+        )),
+        ProxyProtocol::Socks4 | ProxyProtocol::Socks5 => Ok(format!("socks={address}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(host: &str, protocol: ProxyProtocol) -> ProxyEndpoint {
+        ProxyEndpoint {
+            id: "test".into(),
+            name: "test".into(),
+            protocol,
+            host: host.into(),
+            port: 1080,
+            username: None,
+            password_ref: None,
+            enabled: true,
+            health: crate::model::Health::Unknown,
+            latency_ms: None,
         }
-        ProxyProtocol::Socks4 | ProxyProtocol::Socks5 => format!("socks={address}"),
+    }
+
+    #[test]
+    fn local_wininet_state_does_not_require_a_pipe_server() {
+        let router = WindowsTrafficRouter::new();
+        // Simulate completed snapshot capture without reading or writing the registry.
+        *router.installed.lock().unwrap() = true;
+        router.set_running(true).unwrap();
+        assert!(*router.running.lock().unwrap());
+    }
+
+    #[test]
+    fn wininet_proxy_value_brackets_ipv6_hosts() {
+        assert_eq!(
+            proxy_server_value(&endpoint("2001:db8::1", ProxyProtocol::Http)).unwrap(),
+            "http=[2001:db8::1]:1080;https=[2001:db8::1]:1080"
+        );
+    }
+
+    #[test]
+    fn system_proxy_rejects_credentials_it_cannot_forward() {
+        let mut endpoint = endpoint("proxy.example", ProxyProtocol::Http);
+        endpoint.username = Some("user".into());
+        endpoint.password_ref = Some("Relay/Proxy/test".into());
+
+        assert!(proxy_server_value(&endpoint).is_err());
+    }
+
+    #[test]
+    fn system_proxy_rejects_tls_to_proxy_endpoints() {
+        assert!(proxy_server_value(&endpoint("proxy.example", ProxyProtocol::Https)).is_err());
+    }
+
+    #[test]
+    fn wininet_write_failure_rolls_back_the_previous_values() {
+        let previous = SystemProxySnapshot {
+            enabled: 1,
+            server: Some("old.proxy:1080".into()),
+            bypass: Some("localhost".into()),
+        };
+        let next = SystemProxySnapshot {
+            enabled: 1,
+            server: Some("new.proxy:1080".into()),
+            bypass: Some("<local>".into()),
+        };
+        let mut writes = Vec::new();
+        let mut fail_first_write = true;
+        let result = apply_system_proxy_transaction(
+            &previous,
+            &next,
+            |snapshot| {
+                writes.push(snapshot.clone());
+                if fail_first_write {
+                    fail_first_write = false;
+                    Err(PlatformError::Failed("simulated registry failure".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            || Ok(()),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(writes, [next, previous]);
     }
 }
 
@@ -315,17 +396,52 @@ fn write_system_proxy(
     server: Option<&str>,
     bypass: Option<&str>,
 ) -> Result<(), PlatformError> {
+    let previous = read_system_proxy()?;
+    let next = SystemProxySnapshot {
+        enabled,
+        server: server.map(str::to_owned),
+        bypass: bypass.map(str::to_owned),
+    };
+    apply_system_proxy_transaction(
+        &previous,
+        &next,
+        write_system_proxy_values,
+        notify_system_proxy_changed,
+    )
+}
+
+fn apply_system_proxy_transaction(
+    previous: &SystemProxySnapshot,
+    next: &SystemProxySnapshot,
+    mut write_values: impl FnMut(&SystemProxySnapshot) -> Result<(), PlatformError>,
+    mut notify: impl FnMut() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    match write_values(next).and_then(|()| notify()) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let rollback = write_values(previous).and_then(|()| notify());
+            match rollback {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(PlatformError::Failed(format!(
+                    "{error}; restoring the previous WinINet settings also failed: {rollback_error}"
+                ))),
+            }
+        }
+    }
+}
+
+fn write_system_proxy_values(snapshot: &SystemProxySnapshot) -> Result<(), PlatformError> {
     let key = RegistryKey::open(KEY_SET_VALUE)?;
-    write_dword(key.raw(), PROXY_ENABLE, enabled)?;
-    match server {
+    write_dword(key.raw(), PROXY_ENABLE, 0)?;
+    match snapshot.server.as_deref() {
         Some(server) => write_string(key.raw(), PROXY_SERVER, server)?,
         None => delete_value(key.raw(), PROXY_SERVER)?,
     }
-    match bypass {
+    match snapshot.bypass.as_deref() {
         Some(bypass) => write_string(key.raw(), PROXY_OVERRIDE, bypass)?,
         None => delete_value(key.raw(), PROXY_OVERRIDE)?,
     }
-    notify_system_proxy_changed()
+    write_dword(key.raw(), PROXY_ENABLE, snapshot.enabled)
 }
 
 fn notify_system_proxy_changed() -> Result<(), PlatformError> {

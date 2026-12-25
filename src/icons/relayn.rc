@@ -1,2 +1,25 @@
 // GPUI loads the main window icon from resource 1.
 1 ICON "relayn.ico"
+
+1 VERSIONINFO
+FILEVERSION APP_VERSION_NUM
+PRODUCTVERSION APP_VERSION_NUM
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", APP_DEVELOPER
+            VALUE "FileDescription", "RelayN"
+            VALUE "FileVersion", APP_VERSION
+            VALUE "ProductName", "RelayN"
+            VALUE "ProductVersion", APP_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

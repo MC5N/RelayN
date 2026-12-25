@@ -1,7 +1,54 @@
 use super::*;
+use crate::{
+    connection_view::{Kind, Status},
+    model::ConnectionMode as Mode,
+};
 use gpui::{point, Div, MouseButton, Pixels, Point, Stateful};
 use model::{ProxyChain, UdpPolicy};
 use monitor::bytes;
+
+// GPUI clips descendants to a rectangle. Let the parent paint shared backgrounds
+// and match edge controls to the inside of the one-pixel border.
+pub(super) const PANE_RADIUS: f32 = 8.;
+const DIALOG_RADIUS: f32 = 10.;
+const UI_FONT: &str = "Segoe UI";
+const UI_FONT_SIZE: f32 = 13.;
+const MENU_ROW_HEIGHT: f32 = 23.;
+const MENU_MARK_WIDTH: f32 = 27.;
+const MENU_ICON_SIZE: f32 = 16.;
+const MENU_ICON_GAP: f32 = 8.;
+
+fn parse_dns_servers(input: &str) -> Result<Vec<String>, ()> {
+    let servers = input
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if servers
+        .iter()
+        .any(|server| server.parse::<std::net::IpAddr>().is_err())
+    {
+        Err(())
+    } else {
+        Ok(servers)
+    }
+}
+
+#[cfg(test)]
+mod dns_input_tests {
+    use super::parse_dns_servers;
+
+    #[test]
+    fn dns_editor_accepts_ipv4_ipv6_and_delimited_lists() {
+        assert_eq!(
+            parse_dns_servers(" 9.9.9.9; 2001:4860:4860::8888, 1.1.1.1 ").unwrap(),
+            ["9.9.9.9", "2001:4860:4860::8888", "1.1.1.1"]
+        );
+        assert!(parse_dns_servers(" ; , ").unwrap().is_empty());
+        assert!(parse_dns_servers("9.9.9.9; dns.example").is_err());
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Menu {
@@ -13,16 +60,29 @@ pub enum Menu {
     Appearance,
     Languages,
     Connection,
+    ModePicker,
+    ProtocolPicker,
+    KindPicker,
+    StatusPicker,
     Output,
     Quick,
 }
 impl Menu {
-    fn titlebar(self) -> bool {
+    fn caption_picker(self) -> bool {
         matches!(self, Self::Appearance | Self::Languages)
     }
 
     fn context(self) -> bool {
-        matches!(self, Self::Connection | Self::Output | Self::Quick)
+        matches!(
+            self,
+            Self::Connection
+                | Self::Output
+                | Self::Quick
+                | Self::ModePicker
+                | Self::ProtocolPicker
+                | Self::KindPicker
+                | Self::StatusPicker
+        )
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,7 +103,15 @@ pub enum Action {
     Verbose,
     Verbosity,
     Large,
-    Routed,
+    SetMode(Mode),
+    Protocol(model::ConnectionProtocol),
+    Decision(Option<Kind>),
+    ShowStatus(Status),
+    GroupProcesses,
+    OnlyProcess,
+    OnlyHost,
+    ClearFilters,
+    RevealAll,
     Connections,
     Statistics,
     Traffic,
@@ -55,6 +123,7 @@ pub enum Action {
     Direction,
     ClearGraph,
     ClearLog,
+    FollowConnections,
     CopyLog,
     Level(u8),
     Font(u8),
@@ -64,7 +133,9 @@ pub enum Action {
     CopyRow,
     CopyTarget,
     CopyName,
+    ToggleUdp,
     Udp(UdpPolicy),
+    StrictDomains,
     Help,
 }
 #[derive(Default)]
@@ -74,10 +145,14 @@ pub struct Desktop {
     pub(super) hovered_menu: Option<(Menu, bool)>,
     pub hint: Option<&'static str>,
     pub resize: Option<bool>,
+    pub list_drag: Option<list_controls::Drag>,
     pub picked: Option<String>,
     pub chain: ProxyChain,
     pub editing_chain: bool,
+    pub display: model::ConnectionPrefs,
+    pub retention: [String; 4],
     pub dns_names: String,
+    pub dns_servers: String,
     pub dns_only: bool,
     pub dns_remote: bool,
 }
@@ -109,8 +184,9 @@ impl RelayApp {
         over: bool,
         cx: &mut Context<Self>,
     ) {
-        if (self.panel != Panel::Connections && !menu.titlebar())
+        if (self.panel != Panel::Connections && !menu.caption_picker())
             || self.desk.resize.is_some()
+            || self.desk.list_drag.is_some()
             || self.desk.menu.is_some_and(|(m, _)| m.context())
         {
             return;
@@ -162,6 +238,15 @@ impl RelayApp {
             self.desk.dns_only = self.state.settings.dns_only;
             self.desk.dns_remote = self.state.settings.resolve_hostnames_remotely;
         }
+        if p == Panel::ConnectionSettings {
+            self.edit_connection_settings(self.state.settings.layout.connection_view.clone());
+        }
+        if p == Panel::Settings {
+            self.desk.dns_servers = match &self.state.settings.dns_mode {
+                DnsMode::Custom { servers } => servers.join("; "),
+                _ => self.state.settings.saved_dns_servers.join("; "),
+            };
+        }
         self.panel = p;
         cx.notify();
     }
@@ -208,10 +293,43 @@ impl RelayApp {
                     self.refresh_monitor();
                 }
             }
-            Routed => {
-                self.routed_only = !self.routed_only;
-                self.monitor.paused = false;
-                self.refresh_monitor();
+            SetMode(mode) => {
+                l.connection_view.mode = mode;
+                l.connection_view.status = Status::Auto;
+                if mode != Mode::All && l.connection_view.kind == Some(Kind::Observed) {
+                    l.connection_view.kind = None;
+                }
+            }
+            Protocol(value) => l.connection_view.protocol = value,
+            Decision(value) => {
+                l.connection_view.kind = value;
+                if value == Some(Kind::Observed) {
+                    l.connection_view.mode = Mode::All;
+                    l.connection_view.status = Status::Auto;
+                }
+            }
+            ShowStatus(status) => l.connection_view.status = status,
+            GroupProcesses => {
+                l.connection_view.grouped = !l.connection_view.grouped;
+                self.monitor.filters.collapsed.clear();
+            }
+            OnlyProcess | OnlyHost => {
+                if let Some(row) = self.visible_selection() {
+                    if cmd == OnlyProcess {
+                        self.monitor.filters.process = Some((row.process.clone(), row.pid));
+                    } else {
+                        self.monitor.filters.host = Some(row.host().to_owned());
+                    }
+                }
+            }
+            ClearFilters | RevealAll => {
+                if cmd == RevealAll {
+                    l.connection_view.mode = Mode::All;
+                }
+                l.connection_view.protocol = model::ConnectionProtocol::All;
+                l.connection_view.kind = None;
+                l.connection_view.status = Status::Auto;
+                self.clear_connection_filters(cx);
             }
             Verbose | Verbosity => l.verbose = !l.verbose,
             Large => l.large = !l.large,
@@ -229,7 +347,8 @@ impl RelayApp {
             ResetLayout => {
                 *l = Default::default();
                 self.monitor.sort = None;
-                self.monitor.sort_rows();
+                self.monitor.sort_rows(&l.connection_view);
+                self.clear_connection_filters(cx);
             }
             CopyStats => {
                 copy = Some(
@@ -242,11 +361,12 @@ impl RelayApp {
             }
             ResetStats => self.reset_statistics(),
             ClearGraph => self.monitor.samples.clear(),
+            FollowConnections => l.follow_connections = !l.follow_connections,
             ClearLog => self.monitor.log.clear(),
             CopyLog => {
                 copy = Some(
-                    self.visible_output()
-                        .map(|(_, s)| s.as_str())
+                    self.output_indices()
+                        .map(|i| self.monitor.log[i].text.as_str())
                         .collect::<Vec<_>>()
                         .join("\r\n"),
                 )
@@ -257,8 +377,7 @@ impl RelayApp {
             }
             Disconnect => {
                 let ok = self
-                    .monitor
-                    .selected()
+                    .visible_selection()
                     .and_then(|r| r.flow)
                     .is_some_and(|id| self.rule_engine.disconnect(id));
                 if !ok {
@@ -272,20 +391,35 @@ impl RelayApp {
                 }
             }
             MakeRule | CopyRow | CopyTarget | CopyName => {
-                if let Some(r) = self.monitor.selected() {
+                if let Some(r) = self.visible_selection() {
                     let name = r.process.clone();
                     match cmd {
                         CopyRow => {
-                            copy = Some(
-                                r.columns(true, self.monitor.now.unwrap_or_else(SystemTime::now))
-                                    .join("\t"),
-                            )
+                            let mut columns = r.display_columns(
+                                true,
+                                self.monitor.now.unwrap_or_else(SystemTime::now),
+                                &self.state.settings.layout.connection_view,
+                            );
+                            if let Some(detail) = &r.detail {
+                                columns[2].push_str(&format!(" · {detail}"));
+                            }
+                            copy = Some(columns.join("\t"));
                         }
                         CopyTarget => copy = Some(r.target.clone()),
                         CopyName => copy = Some(name),
                         _ => {
+                            let Some(pid) = r.pid else {
+                                self.set_notice(
+                                    self.tr(
+                                        "无法识别进程，不能为此连接创建应用规则。",
+                                        "Cannot create an application rule for an unknown process.",
+                                    ),
+                                    cx,
+                                );
+                                return;
+                            };
                             let pat = if name.starts_with("PID ") {
-                                format!("pid={}", r.pid.unwrap_or_default())
+                                format!("pid={pid}")
                             } else {
                                 name.clone()
                             };
@@ -299,23 +433,58 @@ impl RelayApp {
                     self.set_notice(self.tr("请先选择连接。", "Select a connection first."), cx);
                 }
             }
-            Udp(mode) => self.state.settings.udp_policy = mode,
+            ToggleUdp => self.state.settings.toggle_udp(),
+            Udp(mode) => self.state.settings.set_udp_policy(mode),
+            StrictDomains => {
+                self.state.settings.strict_domains = !self.state.settings.strict_domains
+            }
             Help => {
                 let bundled = std::env::current_exe()
                     .ok()
-                    .map(|p| p.with_file_name("README.md"));
-                let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
+                    .map(|p| p.with_file_name("docs").join("guide.html"));
+                let source =
+                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/guide.html");
                 if let Some(path) = bundled
                     .filter(|p| p.is_file())
                     .or_else(|| source.is_file().then_some(source))
                 {
                     cx.open_with_system(&path);
+                } else {
+                    self.set_notice(
+                        self.tr(
+                            "未找到 guide.html，请重新解压完整程序包或重新安装。",
+                            "Missing guide.html. Extract the complete package or reinstall RelayN.",
+                        ),
+                        cx,
+                    );
                 }
             }
         }
         if matches!(
             cmd,
-            Verbose
+            SetMode(_)
+                | Protocol(_)
+                | Decision(_)
+                | ShowStatus(_)
+                | GroupProcesses
+                | OnlyProcess
+                | OnlyHost
+                | ClearFilters
+                | RevealAll
+                | ResetLayout
+        ) {
+            self.check_selection();
+        }
+        if matches!(
+            cmd,
+            SetMode(_)
+                | Protocol(_)
+                | Decision(_)
+                | ShowStatus(_)
+                | ClearFilters
+                | GroupProcesses
+                | RevealAll
+                | Verbose
                 | Large
                 | Connections
                 | Traffic
@@ -323,10 +492,13 @@ impl RelayApp {
                 | Output
                 | Speed
                 | Direction
+                | FollowConnections
                 | Level(_)
                 | Font(_)
                 | ResetLayout
+                | ToggleUdp
                 | Udp(_)
+                | StrictDomains
                 | Find
         ) {
             self.persist(cx);
@@ -399,30 +571,13 @@ impl RelayApp {
             (false, "f3") => Find,
             (false, "f1") => Help,
             (false, "space") if self.active_field.is_none() => Pause,
-            (false, "delete") if self.monitor.selected().is_some() => Disconnect,
-            (false, "up")
-                if self.panel == Panel::Connections && self.monitor.selected().is_some() =>
+            (false, "delete")
+                if self.active_field.is_none() && self.visible_selection().is_some() =>
             {
-                let rows = &self.monitor.rows;
-                let index = rows
-                    .iter()
-                    .position(|r| Some(r.id) == self.monitor.selected)
-                    .unwrap_or(0);
-                self.monitor.selected = rows.get(index.saturating_sub(1)).map(|r| r.id);
-                cx.notify();
-                return true;
+                Disconnect
             }
-            (false, "down")
-                if self.panel == Panel::Connections && self.monitor.selected().is_some() =>
-            {
-                let rows = &self.monitor.rows;
-                let index = rows
-                    .iter()
-                    .position(|r| Some(r.id) == self.monitor.selected)
-                    .unwrap_or(0);
-                self.monitor.selected = rows
-                    .get((index + 1).min(rows.len().saturating_sub(1)))
-                    .map(|r| r.id);
+            (false, "up" | "down") if self.active_field.is_none() => {
+                self.move_selection(key == "down");
                 cx.notify();
                 return true;
             }
@@ -505,7 +660,7 @@ impl RelayApp {
                     self.state.settings.udp_policy == UdpPolicy::Rules,
                 ),
                 (
-                    t("UDP 直连", "Bypass UDP traffic"),
+                    t("关闭 UDP 分流（全部直连）", "UDP routing off (all direct)"),
                     Udp(UdpPolicy::Direct),
                     self.state.settings.udp_policy == UdpPolicy::Direct,
                 ),
@@ -519,11 +674,16 @@ impl RelayApp {
                     Udp(UdpPolicy::BlockMatched),
                     self.state.settings.udp_policy == UdpPolicy::BlockMatched,
                 ),
+                (
+                    t("域名未知时阻止网页直连", "Block direct if web host unknown"),
+                    StrictDomains,
+                    self.state.settings.strict_domains,
+                ),
                 (t("系统代理", "System Proxy"), System, self.state.running),
                 (
                     t("全局隧道…", "Global Tunnel…"),
                     Open(Panel::Tunnel),
-                    self.tunnel.is_active(),
+                    matches!(self.tunnel.state(), TunnelState::Running),
                 ),
                 (t("首选项…", "Preferences…"), Open(Panel::Settings), false),
             ],
@@ -532,6 +692,11 @@ impl RelayApp {
                 (t("普通", "Normal"), Level(1), l.log_level == 1),
                 (t("详细", "Verbose"), Level(2), l.log_level == 2),
                 (t("调试", "Debug"), Level(3), l.log_level == 3),
+                (
+                    t("跟随连接列表筛选", "Follow connection filters"),
+                    FollowConnections,
+                    l.follow_connections,
+                ),
                 (t("小字体", "Small font"), Font(0), l.font == 0),
                 (t("中字体", "Medium font"), Font(1), l.font == 1),
                 (t("大字体", "Large font"), Font(2), l.font == 2),
@@ -556,8 +721,22 @@ impl RelayApp {
                 ),
                 (
                     t("仅显示已分流连接", "Routed only"),
-                    Routed,
-                    self.routed_only,
+                    SetMode(if l.connection_view.mode == Mode::Routed {
+                        Mode::Smart
+                    } else {
+                        Mode::Routed
+                    }),
+                    l.connection_view.mode == Mode::Routed,
+                ),
+                (
+                    t("连接显示设置…", "Connection display…"),
+                    Open(Panel::ConnectionSettings),
+                    false,
+                ),
+                (
+                    t("按进程分组", "Group by process"),
+                    GroupProcesses,
+                    l.connection_view.grouped,
                 ),
                 (t("暂停刷新", "Pause display"), Pause, self.monitor.paused),
                 (t("重置布局", "Reset Layout"), ResetLayout, false),
@@ -580,7 +759,17 @@ impl RelayApp {
                     false,
                 ),
             ],
+            Menu::ModePicker | Menu::ProtocolPicker | Menu::KindPicker | Menu::StatusPicker => {
+                self.filter_entries(menu)
+            }
             Menu::Connection => vec![
+                (t("只显示此进程", "Only this process"), OnlyProcess, false),
+                (
+                    t("只显示此域名或 IP", "Only this host or IP"),
+                    OnlyHost,
+                    false,
+                ),
+                (t("清除筛选", "Clear filters"), ClearFilters, false),
                 (t("断开分流连接", "Disconnect"), Disconnect, false),
                 (
                     t("为应用添加规则…", "Create application rule…"),
@@ -598,7 +787,7 @@ impl RelayApp {
                 (t("大图标", "Large icons"), Large, l.large),
             ],
         };
-        if menu.context() {
+        if matches!(menu, Menu::Quick | Menu::Connection | Menu::Output) {
             let settings = &self.state.settings;
             items.extend([
                 (
@@ -657,6 +846,15 @@ impl RelayApp {
             .child(glyph)
     }
     pub fn caption(&self, label: String, cmd: Action, cx: &mut Context<Self>) -> Div {
+        self.caption_with_hidden(label, cmd, 0, cx)
+    }
+    pub fn caption_with_hidden(
+        &self,
+        label: String,
+        cmd: Action,
+        hidden: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .h(px(27.))
@@ -665,7 +863,6 @@ impl RelayApp {
             .pl(px(10.))
             .pr(px(2.))
             .justify_between()
-            .bg(self.theme.canvas)
             .border_b_1()
             .border_color(self.theme.border)
             .child(
@@ -680,7 +877,25 @@ impl RelayApp {
                             .rounded_full()
                             .bg(self.theme.accent),
                     )
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(label)),
+                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(label))
+                    .when(hidden > 0, |v| {
+                        v.child(
+                            div()
+                                .id("reveal-all")
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .text_color(self.theme.accent)
+                                .ml(px(6.))
+                                .child(if self.state.settings.locale == Locale::ZhCn {
+                                    format!("已隐藏 {hidden} 条 · 查看全部")
+                                } else {
+                                    format!("{hidden} hidden · Show all")
+                                })
+                                .on_click(
+                                    cx.listener(|a, _, w, cx| a.execute(Action::RevealAll, w, cx)),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -707,49 +922,72 @@ impl RelayApp {
                     .on_click(cx.listener(move |a, _, w, cx| a.execute(cmd, w, cx))),
             )
     }
-    fn menubar(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn menu_button(
+        &self,
+        menu: Menu,
+        width: f32,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        div()
+            .id(format!("menu-{menu:?}"))
+            .rounded(px(4.))
+            .w(px(width))
+            .h(px(if cfg!(windows) { 27. } else { 25. }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(self.desk.menu.is_some_and(|(m, _)| menu == m), |v| {
+                v.bg(self.theme.selected)
+            })
+            .when(
+                self.panel == Panel::Connections || menu.caption_picker(),
+                |v| {
+                    v.cursor_pointer()
+                        .hover(|v| v.bg(self.theme.hover))
+                        .on_hover(cx.listener(move |a, over: &bool, _, cx| {
+                            a.hover_menu(menu, pos, false, *over, cx);
+                        }))
+                        .on_click(cx.listener(move |a, _, _, cx| {
+                            a.blur_input(cx);
+                            a.dismiss_menus();
+                            a.desk.hovered_menu = Some((menu, false));
+                            a.desk.menu = Some((menu, pos));
+                            cx.notify();
+                        }))
+                },
+            )
+    }
+
+    pub(super) fn menubar(&self, mut left: f32, height: f32, cx: &mut Context<Self>) -> Div {
+        let enabled = self.panel == Panel::Connections;
         let mut bar = div()
             .flex()
             .items_center()
-            .h(px(25.))
+            .h(px(height))
+            .text_size(px(13.))
+            .when(!enabled, |v| v.opacity(0.5))
             .flex_shrink_0()
             .bg(self.theme.chrome);
-        for (i, (menu, label)) in [
+        for (menu, label) in [
             (Menu::File, self.tr("文件", "File")),
             (Menu::Profile, self.tr("配置文件", "Profile")),
             (Menu::Log, self.tr("日志", "Log")),
             (Menu::View, self.tr("视图", "View")),
             (Menu::Help, self.tr("帮助", "Help")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let pos = point(px(i as f32 * 68.), px(titlebar::HEIGHT + 25.));
-            bar = bar.child(
-                div()
-                    .id(("menu", i))
-                    .rounded(px(4.))
-                    .w(px(68.))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(self.desk.menu.is_some_and(|(m, _)| menu == m), |v| {
-                        v.bg(self.theme.selected)
-                    })
-                    .hover(|v| v.bg(self.theme.hover))
-                    .child(label)
-                    .on_hover(cx.listener(move |a, over: &bool, _, cx| {
-                        a.hover_menu(menu, pos, false, *over, cx);
-                    }))
-                    .on_click(cx.listener(move |a, _, _, cx| {
-                        a.blur_input(cx);
-                        a.dismiss_menus();
-                        a.desk.hovered_menu = Some((menu, false));
-                        a.desk.menu = Some((menu, pos));
-                        cx.notify();
-                    })),
-            );
+        ] {
+            let width = if cfg!(windows) {
+                if menu == Menu::Profile {
+                    76.
+                } else {
+                    50.
+                }
+            } else {
+                68.
+            };
+            let pos = point(px(left), px(height));
+            left += width;
+            bar = bar.child(self.menu_button(menu, width, pos, cx).child(label));
         }
         bar
     }
@@ -757,10 +995,12 @@ impl RelayApp {
         &self,
         menu: Menu,
         pos: Point<Pixels>,
-        width: f32,
-        height: f32,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let viewport = window.viewport_size();
+        let width = f32::from(viewport.width);
+        let height = f32::from(viewport.height);
         let entries = self.entries(menu);
         let divider = || div().mx(px(6.)).my(px(3.)).h(px(1.)).bg(self.theme.border);
         let theme_height = 58.;
@@ -769,15 +1009,41 @@ impl RelayApp {
             Menu::Output | Menu::Connection => theme_height + 14.,
             _ => 0.,
         };
-        let item_height = if menu.titlebar() { 32. } else { 26. };
-        let popup_width = if menu.titlebar() { 168. } else { 278. };
-        let x = if menu.titlebar() {
+        // The context menus also contain three theme buttons in a single row.
+        let popup_width = if matches!(menu, Menu::Quick | Menu::Output | Menu::Connection) {
+            278.
+        } else {
+            let font = gpui::font(UI_FONT);
+            let widest = entries
+                .iter()
+                .map(|&(label, cmd, _)| {
+                    let run = gpui::TextRun {
+                        len: label.len(),
+                        font: font.clone(),
+                        ..Default::default()
+                    };
+                    let line =
+                        window
+                            .text_system()
+                            .layout_line(label, px(UI_FONT_SIZE), &[run], None);
+                    let icon = if matches!(cmd, Action::Theme(_)) {
+                        MENU_ICON_SIZE + MENU_ICON_GAP
+                    } else {
+                        0.
+                    };
+                    f32::from(line.width).ceil() + icon
+                })
+                .fold(0., f32::max);
+            // Include both borders and padding (8 px), plus 12 px after the label.
+            (widest + MENU_MARK_WIDTH + 8. + 12.).max(104.)
+        };
+        let x = if menu.caption_picker() {
             titlebar::button_right(width, menu) - popup_width
         } else {
             f32::from(pos.x).min(width - popup_width - 2.).max(0.)
         };
         let y = f32::from(pos.y)
-            .min(height - entries.len() as f32 * item_height - extra - 10.)
+            .min(height - entries.len() as f32 * MENU_ROW_HEIGHT - extra - 10.)
             .max(titlebar::HEIGHT);
         let mut popup = div()
             .id(format!("popup-{menu:?}"))
@@ -800,13 +1066,7 @@ impl RelayApp {
                 }))
             })
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down_out(cx.listener(move |a, event: &gpui::MouseDownEvent, _, cx| {
-                if menu.titlebar()
-                    && event.button == MouseButton::Left
-                    && titlebar::over_button(width, menu, event.position)
-                {
-                    return;
-                }
+            .on_mouse_down_out(cx.listener(|a, _: &gpui::MouseDownEvent, _, cx| {
                 a.dismiss_menus();
                 cx.notify();
             }));
@@ -841,11 +1101,11 @@ impl RelayApp {
                     .rounded(px(4.))
                     .flex()
                     .items_center()
-                    .h(px(item_height))
+                    .h(px(MENU_ROW_HEIGHT))
                     .hover(|s| s.bg(self.theme.hover))
                     .child(
                         div()
-                            .w(px(27.))
+                            .w(px(MENU_MARK_WIDTH))
                             .flex()
                             .justify_center()
                             .text_color(self.theme.accent)
@@ -868,8 +1128,8 @@ impl RelayApp {
                             v.child(
                                 gpui::svg()
                                     .data(titlebar::theme_icon(mode))
-                                    .size(px(16.))
-                                    .mr(px(8.))
+                                    .size(px(MENU_ICON_SIZE))
+                                    .mr(px(MENU_ICON_GAP))
                                     .text_color(self.theme.text),
                             )
                         },
@@ -892,7 +1152,8 @@ impl RelayApp {
             .border_y_1()
             .border_color(self.theme.border)
             .bg(self.theme.panel);
-        let items: [(&'static [u8], _, _, _); 9] = [
+        let udp = self.state.settings.udp_policy != UdpPolicy::Direct;
+        let items: [(&'static [u8], _, _, _); 10] = [
             (
                 include_bytes!("icons/server.svg"),
                 self.tr("代理服务器", "Proxy Servers"),
@@ -959,6 +1220,20 @@ impl RelayApp {
                 Routing,
                 self.theme.success,
             ),
+            (
+                include_bytes!("icons/transfer.svg"),
+                if udp {
+                    self.tr("UDP 分流", "UDP on")
+                } else {
+                    self.tr("UDP 直连", "UDP off")
+                },
+                ToggleUdp,
+                if udp {
+                    self.theme.success
+                } else {
+                    self.theme.muted
+                },
+            ),
         ];
         for (i, (icon, label, cmd, color)) in items.into_iter().enumerate() {
             let hint = match cmd {
@@ -981,6 +1256,8 @@ impl RelayApp {
                     "暂停刷新连接列表，不影响分流  空格",
                     "Pause display only  Space",
                 ),
+                ToggleUdp if udp => self.tr("关闭 UDP 分流，UDP 单播将直连，包括 DNS 和 QUIC。切换会重建 UDP 会话。","Turn off UDP routing. Unicast UDP, including DNS and QUIC, goes direct. UDP sessions will restart."),
+                ToggleUdp => self.tr("开启 UDP 分流，恢复上次的 UDP 策略。切换会重建 UDP 会话。","Restore the previous UDP policy and restart UDP sessions."),
                 Routing if self.rule_engine.active() => {
                     self.tr("停止按规则分流", "Stop rule-based routing")
                 }
@@ -1003,12 +1280,17 @@ impl RelayApp {
                     .items_center()
                     .when(
                         (cmd == Pause && self.monitor.paused)
+                            || (cmd == ToggleUdp && udp)
                             || (cmd == Routing && self.rule_engine.active()),
                         |e| e.bg(self.theme.selected),
                     )
                     .hover(|s| s.bg(self.theme.hover))
                     .active(|s| s.bg(self.theme.pressed))
-                    .child(gpui::svg().data(icon).size(px(18.)).text_color(color))
+                    .when(
+                        width >= 1050.
+                            || !matches!(cmd, Import | Export | Checker | Open(Panel::NewProfile)),
+                        |e| e.child(gpui::svg().data(icon).size(px(18.)).text_color(color)),
+                    )
                     .child(label)
                     .tooltip(self.tip(hint))
                     .on_click(cx.listener(move |a, _, w, cx| a.execute(cmd, w, cx))),
@@ -1016,7 +1298,7 @@ impl RelayApp {
         }
         bar.child(div().flex_1()).child(
             div()
-                .w(px((width - 810.).clamp(108., 196.)))
+                .w(px((width - 900.).clamp(108., 196.)))
                 .min_w(px(102.))
                 .flex()
                 .child(self.text_field(
@@ -1026,26 +1308,47 @@ impl RelayApp {
                 )),
         )
     }
-    fn visible_output(&self) -> impl Iterator<Item = &(u8, String)> {
-        let level = self.state.settings.layout.log_level;
+    // Both the virtualized panel and Copy Output consume this exact sequence.
+    pub(super) fn output_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let layout = &self.state.settings.layout;
+        let prefs = &layout.connection_view;
+        let level = layout.log_level;
         let search = self.log_filter.trim().to_lowercase();
-        self.monitor.log.iter().filter(move |(l, s)| {
-            *l <= level && (search.is_empty() || s.to_lowercase().contains(&search))
-        })
-    }
-    fn output_view(&self, cx: &mut Context<Self>) -> Div {
-        let level = self.state.settings.layout.log_level;
-        let needle = self.log_filter.trim().to_lowercase();
-        let indices = self
-            .monitor
+        let connection_search = self.connection_filter.trim().to_lowercase();
+        let monitor = &self.monitor;
+        monitor
             .log
             .iter()
             .enumerate()
-            .filter_map(|(i, (l, s))| {
-                (*l <= level && (needle.is_empty() || s.to_lowercase().contains(&needle)))
-                    .then_some(i)
+            .filter_map(move |(i, entry)| {
+                if entry.level > level {
+                    return None;
+                }
+                if let Some(row) = &entry.connection {
+                    if layout.follow_connections {
+                        if !row.in_mode(prefs.mode, prefs, monitor.routed)
+                            || !monitor.filters.matches_event(row, prefs)
+                            || !row.matches_filter(&connection_search)
+                        {
+                            return None;
+                        }
+                    } else if level == 1 && !row.in_mode(Mode::Smart, prefs, entry.routed) {
+                        return None;
+                    }
+                }
+                (search.is_empty()
+                    || entry.text.to_lowercase().contains(&search)
+                    || entry
+                        .connection
+                        .as_ref()
+                        .and_then(|r| r.detail.as_ref())
+                        .is_some_and(|detail| detail.to_lowercase().contains(&search)))
+                .then_some(i)
             })
-            .collect::<Vec<_>>();
+    }
+    fn output_view(&self, cx: &mut Context<Self>) -> Div {
+        let indices = self.output_indices().collect::<Vec<_>>();
+        let follow = self.state.settings.layout.follow_connections;
         let font = [11., 13., 15.][self.state.settings.layout.font.min(2) as usize];
         let owner = cx.entity().downgrade();
         let lines = gpui::uniform_list("log-lines", indices.len(), move |range, _, cx| {
@@ -1054,21 +1357,36 @@ impl RelayApp {
             };
             let app = app.read(cx);
             range
-                .filter_map(|i| app.monitor.log.get(*indices.get(i)?))
-                .map(|(level, line)| {
+                .filter_map(|i| {
+                    let index = *indices.get(i)?;
+                    Some((index, app.monitor.log.get(index)?))
+                })
+                .map(|(index, entry)| {
                     div()
+                        .id(("log-line", index))
+                        .when_some(
+                            entry.connection.as_ref().and_then(|r| r.detail.as_ref()),
+                            |v, detail| v.tooltip(app.tip(detail.clone())),
+                        )
                         .h(px(font + 6.))
                         .px(px(5.))
                         .text_size(px(font))
                         .line_height(px(font + 6.))
                         .truncate()
-                        .text_color(match level {
+                        .text_color(match entry.level {
                             0 => app.theme.warning,
+                            _ if entry
+                                .connection
+                                .as_ref()
+                                .is_some_and(|r| r.kind == Kind::Interrupted) =>
+                            {
+                                app.theme.interruption
+                            }
                             1 => app.theme.text,
                             2 => app.theme.accent,
                             _ => app.theme.muted,
                         })
-                        .child(line.clone())
+                        .child(entry.text.clone())
                 })
                 .collect()
         })
@@ -1079,7 +1397,7 @@ impl RelayApp {
             .flex()
             .flex_col()
             .size_full()
-            .rounded(px(8.))
+            .rounded(px(PANE_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(self.theme.border)
@@ -1135,9 +1453,53 @@ impl RelayApp {
                                     cx,
                                 ))
                             }),
+                    )
+                    .child(
+                        div()
+                            .id("follow-connection-filters")
+                            .ml(px(5.))
+                            .px(px(8.))
+                            .h(px(24.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .cursor_pointer()
+                            .rounded(px(4.))
+                            .text_size(px(12.))
+                            .when(follow, |v| {
+                                v.bg(self.theme.selected).text_color(self.theme.accent)
+                            })
+                            .hover(|s| s.bg(self.theme.hover))
+                            .tooltip(self.tip(self.tr(
+                                "同步连接模式和筛选条件，保留历史事件",
+                                "Apply connection mode and filters without expiring log entries",
+                            )))
+                            .child(
+                                div()
+                                    .size(px(14.))
+                                    .rounded(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(if follow {
+                                        self.theme.accent
+                                    } else {
+                                        self.theme.control_border
+                                    })
+                                    .when(follow, |v| {
+                                        v.bg(self.theme.accent)
+                                            .text_color(self.theme.on_accent)
+                                            .child("✓")
+                                    }),
+                            )
+                            .child(self.tr("跟随连接列表筛选", "Follow connection filters"))
+                            .on_click(cx.listener(|a, _, w, cx| {
+                                a.execute(Action::FollowConnections, w, cx)
+                            })),
                     ),
             )
-            .child(lines)
+            .child(self.list_with_scrollbar(list_controls::List::Output, lines, cx))
     }
 
     pub fn save_dns(&mut self, cx: &mut Context<Self>) {
@@ -1149,6 +1511,139 @@ impl RelayApp {
             self.open_panel(Panel::Connections, cx);
         }
     }
+
+    pub fn save_custom_dns(&mut self, cx: &mut Context<Self>) {
+        let Ok(servers) = parse_dns_servers(&self.desk.dns_servers) else {
+            self.invalid(
+                EditField::DnsServers,
+                self.tr(
+                    "请输入有效的 IPv4 或 IPv6 地址。",
+                    "Enter valid IPv4 or IPv6 addresses.",
+                ),
+                cx,
+            );
+            return;
+        };
+        if matches!(&self.state.settings.dns_mode, DnsMode::Custom { .. }) && servers.is_empty() {
+            self.invalid(
+                EditField::DnsServers,
+                self.tr(
+                    "自定义 DNS 至少需要一个解析器地址。",
+                    "Custom DNS requires at least one resolver address.",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.state.settings.saved_dns_servers = servers.clone();
+        if matches!(&self.state.settings.dns_mode, DnsMode::Custom { .. }) {
+            self.state.settings.dns_mode = DnsMode::Custom { servers };
+        }
+        if self.persist(cx) {
+            self.set_notice(self.tr("DNS 解析器已保存。", "DNS resolvers saved."), cx);
+        }
+    }
+    fn about_view(&self, cx: &mut Context<Self>) -> Div {
+        let t = |z, e| self.tr(z, e);
+        let row = |label: &'static str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .child(div().w(px(100.)).text_color(self.theme.muted).child(label))
+                .child(value)
+        };
+        let profile = self
+            .profile_store
+            .path()
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(gpui::img(titlebar::LOGO.clone()).size(px(44.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_size(px(21.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("RelayN"),
+                            )
+                            .child(t(
+                                "按应用、域名或端口监视连接并分流。",
+                                "Monitor and route connections by app, host or port.",
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .border_y_1()
+                    .border_color(self.theme.control_border)
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(row(
+                        t("开发者", "Developer"),
+                        env!("CARGO_PKG_AUTHORS").into(),
+                    ))
+                    .child(row(
+                        t("版本", "Version"),
+                        format!(
+                            "{}  ·  Windows {}",
+                            env!("CARGO_PKG_VERSION"),
+                            if cfg!(target_arch = "x86_64") {
+                                "x64"
+                            } else {
+                                std::env::consts::ARCH
+                            }
+                        ),
+                    ))
+                    .child(row(
+                        t("许可证", "License"),
+                        env!("CARGO_PKG_LICENSE").into(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(row(t("当前配置", "Profile"), profile.into_owned()))
+                    .child(div().text_color(self.theme.muted).child(t(
+                        "此文件自动保存代理节点、代理链、分流规则和偏好设置。",
+                        "This file stores your proxies, chains, rules and preferences.",
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(self.action_chip(
+                        t("打开配置目录", "Open profile folder").into(),
+                        false,
+                        cx,
+                        |a, _, w, cx| a.execute(Action::Profiles, w, cx),
+                    ))
+                    .child(self.action_chip(
+                        t("使用说明", "User guide").into(),
+                        true,
+                        cx,
+                        |a, _, w, cx| a.execute(Action::Help, w, cx),
+                    )),
+            )
+    }
+
     fn dialog(&self, height: f32, cx: &mut Context<Self>) -> Div {
         let t = |z, e| self.tr(z, e);
         let title = match self.panel {
@@ -1157,6 +1652,7 @@ impl RelayApp {
             Panel::Chains => t("代理链", "Proxy Chains"),
             Panel::Logs => t("操作记录", "Activity History"),
             Panel::Dns => t("名称解析", "Name Resolution"),
+            Panel::ConnectionSettings => t("连接显示设置", "Connection display"),
             Panel::Settings => t("首选项", "Preferences"),
             Panel::About => t("关于 RelayN", "About RelayN"),
             Panel::Tunnel => t("全局隧道", "Global Tunnel"),
@@ -1179,6 +1675,7 @@ impl RelayApp {
             Panel::Rules=>body.child(self.rules_view(cx)),
             Panel::Chains=>body.child(self.chains_view(cx)),
             Panel::Logs=>body.child(self.logs_view(cx)),
+            Panel::ConnectionSettings=>body.child(self.connection_settings(cx)),
             Panel::Settings=>body.child(self.settings_view(cx)),
             Panel::Tunnel=>body.child(self.tunnel_view(cx)),
             Panel::Dns=>body
@@ -1202,14 +1699,12 @@ impl RelayApp {
                         a.replace_profile(s,cx);
                     }))
                     .child(self.action_chip(t("取消","Cancel").into(),false,cx,|a,_,_,cx|a.open_panel(Panel::Connections,cx)))),
-            Panel::About=>body.child(format!("RelayN   {}",env!("CARGO_PKG_VERSION")))
-                .child(t("Windows 连接监视与代理分流工具。使用 Wintun 和系统网络事件。","Windows connection monitor and rule-based routing with Wintun and Windows network events."))
-                .child(self.profile_store.path().display().to_string()),
+            Panel::About=>body.child(self.about_view(cx)),
             _=>body
         };
         let width = match self.panel {
             Panel::NewProfile | Panel::About => 480.,
-            Panel::Dns => 620.,
+            Panel::Dns | Panel::ConnectionSettings => 620.,
             Panel::Rules => 875.,
             _ => 800.,
         };
@@ -1232,7 +1727,7 @@ impl RelayApp {
                     .bg(self.theme.panel)
                     .border_1()
                     .border_color(self.theme.control_border)
-                    .rounded(px(10.))
+                    .rounded(px(DIALOG_RADIUS))
                     .overflow_hidden()
                     .child(
                         div()
@@ -1242,7 +1737,6 @@ impl RelayApp {
                             .items_center()
                             .justify_between()
                             .pl(px(12.))
-                            .bg(self.theme.panel)
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_size(px(15.))
                             .child(title)
@@ -1252,6 +1746,7 @@ impl RelayApp {
                                     .tooltip(self.tip(self.tr("关闭对话框", "Close dialog")))
                                     .h_full()
                                     .w(px(44.))
+                                    .rounded_tr(px(DIALOG_RADIUS - 1.))
                                     .flex()
                                     .justify_center()
                                     .items_center()
@@ -1304,8 +1799,8 @@ impl RelayApp {
             .flex()
             .flex_col()
             .bg(self.theme.chrome)
-            .font_family("Segoe UI")
-            .text_size(px(13.))
+            .font_family(UI_FONT)
+            .text_size(px(UI_FONT_SIZE))
             .text_color(self.theme.text)
             .track_focus(&self.input_focus)
             .on_key_down(cx.listener(Self::input_key))
@@ -1318,6 +1813,7 @@ impl RelayApp {
                 }),
             )
             .on_mouse_move(cx.listener(move |a, e: &gpui::MouseMoveEvent, _, cx| {
+                a.update_list_drag(e, cx);
                 if let Some(vertical) = a.desk.resize {
                     if e.pressed_button != Some(MouseButton::Left) {
                         a.desk.resize = None;
@@ -1338,14 +1834,22 @@ impl RelayApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|a, _, _, cx| {
+                    a.end_list_drag(cx);
                     if a.desk.resize.take().is_some() {
                         a.persist(cx);
                         cx.notify();
                     }
                 }),
             )
-            .when(cfg!(windows), |v| v.child(self.titlebar(w, cx)))
-            .child(self.menubar(cx))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|a, _, _, cx| a.end_list_drag(cx)),
+            )
+            .child(if cfg!(windows) {
+                self.titlebar(w, cx)
+            } else {
+                self.menubar(0., 25., cx)
+            })
             .child(self.toolbar(width, cx));
         let mut center = div().p(px(5.)).flex_1().min_h(px(0.)).flex().flex_col();
         if top {
@@ -1467,7 +1971,7 @@ impl RelayApp {
             root = root.child(self.dialog(height - titlebar::HEIGHT, cx));
         }
         if let Some((menu, pos)) = self.desk.menu {
-            root = root.child(self.popup(menu, pos, width, height, cx));
+            root = root.child(self.popup(menu, pos, w, cx));
         }
         root
     }

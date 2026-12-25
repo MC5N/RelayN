@@ -13,6 +13,7 @@ pub struct NetworkEvent {
     pub bytes: [u64; 2],
     pub pid: u32,
     pub process: String,
+    pub executable: Option<std::sync::Arc<str>>,
     pub source: SocketAddr,
     pub destination: SocketAddr,
     pub protocol: &'static str,
@@ -31,6 +32,10 @@ struct History {
     by_key: HashMap<Key, u64>,
     recent: BTreeMap<u64, (Key, NetworkEvent)>,
     sequence: u64,
+    // Display only. Never use cached PIDs for policy decisions.
+    identities: HashMap<u32, (String, Option<Arc<str>>)>,
+    cached_at: Option<std::time::Instant>,
+    ignore_pid: Option<u32>,
     bytes: [u64; 2],
     error: Option<String>,
 }
@@ -38,6 +43,9 @@ struct History {
 #[cfg(windows)]
 impl History {
     fn record(&mut self, key: Key, at: SystemTime, delta: [u64; 2], connect: bool) {
+        if Some(key.pid) == self.ignore_pid {
+            return;
+        }
         let existing = self
             .by_key
             .remove(&key)
@@ -45,16 +53,31 @@ impl History {
         let mut row = existing
             .filter(|_| !connect)
             .map(|(_, row)| row)
-            .unwrap_or_else(|| NetworkEvent {
-                at,
-                first: at,
-                bytes: [0; 2],
-                pid: key.pid,
-                process: crate::observer::process_name(key.pid)
-                    .unwrap_or_else(|| format!("PID {}", key.pid)),
-                source: key.source,
-                destination: key.destination,
-                protocol: key.protocol,
+            .unwrap_or_else(|| {
+                if self.identities.len() >= 512
+                    || self
+                        .cached_at
+                        .is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+                {
+                    self.identities.clear();
+                    self.cached_at = Some(std::time::Instant::now());
+                }
+                let (process, executable) = self
+                    .identities
+                    .entry(key.pid)
+                    .or_insert_with(|| crate::observer::process_identity(key.pid))
+                    .clone();
+                NetworkEvent {
+                    at,
+                    first: at,
+                    bytes: [0; 2],
+                    pid: key.pid,
+                    process,
+                    executable,
+                    source: key.source,
+                    destination: key.destination,
+                    protocol: key.protocol,
+                }
             });
         for (i, n) in delta.into_iter().enumerate() {
             row.bytes[i] += n;
@@ -82,15 +105,24 @@ pub struct NetEvents {
 
 impl NetEvents {
     #[cfg(all(test, feature = "ui-tests", windows))]
-    pub fn idle() -> Self {
+    pub fn idle(error: Option<String>) -> Self {
         Self {
-            history: Default::default(),
+            history: Arc::new(Mutex::new(History {
+                error,
+                ..Default::default()
+            })),
             _session: None,
         }
     }
 
     pub fn start() -> Self {
-        let history = Arc::new(Mutex::new(History::default()));
+        Self::start_with_filter(Some(std::process::id()))
+    }
+    fn start_with_filter(ignore_pid: Option<u32>) -> Self {
+        let history = Arc::new(Mutex::new(History {
+            ignore_pid,
+            ..Default::default()
+        }));
         #[cfg(windows)]
         let session = windows::Session::start(history.clone())
             .map_err(|e| {
@@ -381,9 +413,33 @@ mod tests {
     };
 
     #[test]
+    fn display_cache_skips_own_events_and_keeps_external_totals() {
+        let mut history = History {
+            ignore_pid: Some(std::process::id()),
+            ..Default::default()
+        };
+        let mut key = Key {
+            pid: std::process::id(),
+            source: "127.0.0.1:10101".parse().unwrap(),
+            destination: "127.0.0.1:53".parse().unwrap(),
+            protocol: "UDP",
+        };
+        history.record(key, SystemTime::now(), [99, 10], false);
+        assert!(history.identities.is_empty() && history.recent.is_empty());
+        key.pid = 4;
+        for port in 10000..10032 {
+            key.source.set_port(port);
+            history.record(key, SystemTime::now(), [5, 3], false);
+        }
+        assert_eq!(history.identities.len(), 1);
+        assert_eq!(history.bytes, [160, 96]);
+        assert_eq!(history.recent.len(), 32);
+    }
+
+    #[test]
     #[ignore = "requires permission to start a real-time ETW session"]
     fn receives_short_lived_tcp_and_udp_with_actual_process_and_ports() {
-        let monitor = NetEvents::start();
+        let monitor = NetEvents::start_with_filter(None);
         assert!(monitor.snapshot().1.is_none(), "{:?}", monitor.snapshot().1);
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             exercise(&monitor, bind);
@@ -416,14 +472,22 @@ mod tests {
                         && e.destination == dst
                 })
             };
-            if found("TCP", tcp_src, tcp_dst) && found("UDP", udp_src, udp_dst) {
+            let received = events.iter().any(|e| {
+                e.pid == std::process::id()
+                    && e.protocol == "UDP"
+                    && e.source == udp_dst
+                    && e.destination == udp_src
+                    && e.bytes[1] >= 4
+            });
+            if found("TCP", tcp_src, tcp_dst) && found("UDP", udp_src, udp_dst) && received {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "Loopback events absent: TCP {}, UDP {}",
+                "Loopback events absent: TCP {}, UDP {}, received={received}, send={udp_src}, listener={udp_dst}, events={:?}",
                 found("TCP", tcp_src, tcp_dst),
-                found("UDP", udp_src, udp_dst)
+                found("UDP", udp_src, udp_dst),
+                events.iter().filter(|e| e.pid == std::process::id() && e.protocol == "UDP").collect::<Vec<_>>()
             );
             thread::sleep(Duration::from_millis(100));
         }

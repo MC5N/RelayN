@@ -32,7 +32,11 @@ impl RelayApp {
         let zh = s.locale == Locale::ZhCn;
         let status = if self.state.running {
             self.tr("系统代理已开启", "System proxy on")
-        } else if self.tunnel.is_active() {
+        } else if matches!(self.tunnel.state(), TunnelState::Starting) {
+            self.tr("全局隧道正在启动", "Global tunnel starting")
+        } else if matches!(self.tunnel.state(), TunnelState::Stopping) {
+            self.tr("全局隧道正在停止", "Global tunnel stopping")
+        } else if matches!(self.tunnel.state(), TunnelState::Running) {
             self.tr("全局隧道已开启", "Global tunnel on")
         } else {
             self.rule_status_text(zh)

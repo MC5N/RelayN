@@ -10,8 +10,8 @@ Relay is a Windows desktop proxy-routing client built with Rust and GPUI. Its co
 | Rule engine | Ordered process, host, and port conditions with direct, block, proxy, and chain actions | `model::RouteRule`, `flow_router`, `rule_engine` |
 | Rule routing | Wintun-based TCP/UDP capture, per-flow rule selection, traffic totals | `rule_engine.rs`, `rule_udp.rs`, `transparent_net.rs` |
 | System Proxy | WinINet endpoint selection and recovery snapshot | `platform/windows.rs`, `platform::TrafficRouter` |
-| Global Tunnel | Separate `tun2proxy` runner for IPv4 TCP/UDP through SOCKS5 | `tunnel.rs`, `src/bin/relay-tunnel.rs` |
-| Connection observation | Windows connection ownership, ETW events, and TCP-table sampling fallback | `observer.rs`, `net_events.rs` |
+| Global Tunnel | Per-family split routes, interface-bound TCP/UDP through one SOCKS5 node | `tunnel.rs`, `transparent_net.rs`, `vendor/tun2proxy` |
+| Connection observation | Windows connection ownership and ETW events with a fallback to TCP connections and local UDP bindings | `observer.rs`, `net_events.rs`, `rule_udp.rs` |
 | Profiles | Atomic JSON profile writes and restricted Proxifier PPX interchange | `storage/profile_store.rs`, `storage/ppx.rs` |
 | UI | Classic-style workspace, configuration dialogs, activity output, bilingual labels | `desktop.rs`, `controls.rs`, `i18n.rs` |
 
@@ -21,18 +21,18 @@ Relay is a Windows desktop proxy-routing client built with Rust and GPUI. Its co
 GPUI desktop process
   ├─ ProfileStore and ordered rule model
   ├─ RuleEngine → Wintun interface → per-flow direct, proxy, block, or chain route
-  ├─ Windows service IPC → proxy health checks and routing-policy snapshot
+  ├─ Windows service IPC → proxy health checks and service lifecycle
   ├─ System Proxy → WinINet registry settings and saved recovery state
   └─ Global Tunnel → tun2proxy runner and its Wintun interface
 ```
 
-System Proxy, rule routing, and Global Tunnel have separate controls and runtime state. System Proxy updates WinINet settings for applications that follow them. Rule routing captures new flows and applies the current Relay rules. Global Tunnel sends IPv4 TCP/UDP through one selected SOCKS5 endpoint and follows its DNS mode. Stop an active mode through Relay's controls so its state can be restored cleanly.
+System Proxy, rule routing, and Global Tunnel have separate controls and runtime state. System Proxy updates WinINet settings locally. The desktop RuleEngine applies rule edits to new flows. Global Tunnel forwards TCP and UDP through one SOCKS5 endpoint and follows its DNS mode. The separate diagnostic CLI in `src/bin/relay-tunnel.rs` uses the upstream setup path.
 
 ## Data flow
 
 1. `ProfileStore` loads `AppState` from `%APPDATA%\\Relay\\profiles\\default.json`.
 2. The UI applies ordered rule edits to the live `RuleEngine` policy snapshot.
-3. Windows connection observation supplies process ownership and connection state. ETW provides event data when available, with TCP-table sampling as a fallback.
+3. Windows connection observation supplies process ownership and connection state. When ETW fails, polling shows TCP connections and local UDP bindings. The latter do not contribute to active or processed connection counts.
 4. Rule routing captures new flows through Wintun, selects the first matching rule, and records the selected route and byte totals.
 5. The UI combines observed connections and routed flow records for the connection table. The routed-only view filters displayed rows while preserving traffic totals.
 6. Profile import creates a backup before replacing the current profile. Credentials remain referenced through Windows Credential Manager and are omitted from portable profiles.
@@ -41,8 +41,9 @@ System Proxy, rule routing, and Global Tunnel have separate controls and runtime
 
 - Rule routing requires a Wintun interface and administrator permissions. Windows keeps loopback and more-specific local routes on their normal paths.
 - UDP proxy actions require a SOCKS5 endpoint that supports UDP ASSOCIATE. Proxy chains follow the selected chain policy.
-- Global Tunnel currently accepts SOCKS5 endpoints, captures IPv4 TCP/UDP, and does not apply the per-process or destination rules from the Rules view.
-- Forced termination during Global Tunnel setup or teardown does not have full crash recovery. Use a disposable Windows VM for route-changing tests and follow [`TESTING-TRAFFIC.md`](TESTING-TRAFFIC.md).
+- Rule routing uses visible HTTP Host and TLS SNI first. `flow_dns.rs` pairs forwarded UDP DNS replies with pending queries and caches unambiguous address hints for up to five minutes. Hints can select a proxy or block a flow. They cannot replace the actual destination, lift an IP block or change a proxy route to direct. The optional unknown-domain guard blocks otherwise direct web flows when an earlier domain restriction could apply.
+- Both desktop capture modes snapshot the original egress interfaces and add two temporary /1 routes per family with an active default. The desktop tunnel uses a separate Wintun adapter for its synthetic DNS listener and virtual address pool. System DNS mode leaves DNS settings unchanged. The runner binds outbound TCP and UDP sockets to the original interfaces before connecting.
+- Global Tunnel uses one SOCKS5 node and has no per-process or destination rules. Existing more-specific routes can stay direct. Restart after changing networks. Forced termination still requires validation in a disposable Windows VM. See [`TESTING-TRAFFIC.md`](TESTING-TRAFFIC.md).
 - PPX interchange supports common proxy and rule fields. Relay JSON is required for Relay-only settings and unsupported PPX structures.
 
 ## Validation

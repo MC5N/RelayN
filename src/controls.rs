@@ -50,7 +50,7 @@ impl RenderOnce for Button {
 }
 
 struct Tooltip {
-    text: &'static str,
+    text: gpui::SharedString,
     theme: Theme,
 }
 
@@ -58,6 +58,7 @@ impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .font_family("Segoe UI")
+            .max_w(px(440.))
             .text_size(px(12.))
             .text_color(self.theme.text)
             .px(px(10.))
@@ -67,17 +68,24 @@ impl Render for Tooltip {
             .border_1()
             .border_color(self.theme.control_border)
             .shadow_md()
-            .child(self.text)
+            .child(self.text.clone())
     }
 }
 
 impl RelayApp {
     pub(super) fn tip(
         &self,
-        text: &'static str,
+        text: impl Into<gpui::SharedString>,
     ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
         let theme = self.theme;
-        move |_, cx| cx.new(|_| Tooltip { text, theme }).into()
+        let text = text.into();
+        move |_, cx| {
+            cx.new(|_| Tooltip {
+                text: text.clone(),
+                theme,
+            })
+            .into()
+        }
     }
 
     pub(super) fn action_chip(

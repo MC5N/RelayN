@@ -1,8 +1,4 @@
-//! Minimal local routing-service host.
-//!
-//! It owns the named-pipe endpoint and the mutable service-side policy snapshot.
-//! A production WFP callout can replace the `ServiceState` actions without
-//! changing the GPUI client or the IPC schema.
+//! Local proxy-health and lifecycle IPC. The desktop owns live routing.
 
 #[path = "../core/mod.rs"]
 mod core;
@@ -19,9 +15,7 @@ use platform::windows_ipc::NamedPipeServer;
 #[cfg(windows)]
 #[derive(Default)]
 struct ServiceState {
-    running: bool,
     shutdown: bool,
-    rules: Vec<model::RouteRule>,
 }
 
 #[cfg(windows)]
@@ -51,14 +45,10 @@ fn main() {
 fn handle_command(state: &mut ServiceState, command: Command) -> Reply {
     match command {
         Command::Ping => Reply::Pong,
-        Command::SetRunning { running } => {
-            state.running = running;
-            Reply::Accepted
-        }
-        Command::ApplyRules { rules } => {
-            state.rules = rules;
-            Reply::Accepted
-        }
+        Command::SetRunning { .. } | Command::ApplyRules { .. } => Reply::Error {
+            message: "Routing is managed by the desktop RuleEngine. This service cannot change it."
+                .into(),
+        },
         Command::CheckProxy { endpoint } => Reply::Health(
             core::proxy_service::ProxyService::new(std::time::Duration::from_secs(3))
                 .check_with_credentials(
@@ -67,7 +57,6 @@ fn handle_command(state: &mut ServiceState, command: Command) -> Reply {
                 ),
         ),
         Command::Shutdown => {
-            state.running = false;
             state.shutdown = true;
             Reply::Accepted
         }
@@ -77,4 +66,28 @@ fn handle_command(state: &mut ServiceState, command: Command) -> Reply {
 #[cfg(not(windows))]
 fn main() {
     eprintln!("relay-service requires a Windows target");
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn service_does_not_acknowledge_routing_it_cannot_apply() {
+    let mut state = ServiceState::default();
+    for command in [
+        Command::SetRunning { running: true },
+        Command::ApplyRules {
+            rules: vec![model::localhost_rule()],
+        },
+    ] {
+        assert!(matches!(
+            handle_command(&mut state, command),
+            Reply::Error { .. }
+        ));
+    }
+    assert_eq!(handle_command(&mut state, Command::Ping), Reply::Pong);
+    assert!(!state.shutdown);
+    assert_eq!(
+        handle_command(&mut state, Command::Shutdown),
+        Reply::Accepted
+    );
+    assert!(state.shutdown);
 }

@@ -82,11 +82,15 @@ impl RelayApp {
             ProxyPassword => &self.proxy_password,
             RuleName => &self.rule_name,
             DnsNames => &self.desk.dns_names,
+            DnsServers => &self.desk.dns_servers,
             ChainName => &self.desk.chain.name,
             RuleProcess => &self.rule_process,
             RuleHost => &self.rule_host,
             RulePort => &self.rule_ports,
             ConnectionFilter => &self.connection_filter,
+            ExcludeProcesses => &self.desk.display.exclude_processes,
+            ExcludeTargets => &self.desk.display.exclude_hosts,
+            Retention(i) => &self.desk.retention[i],
             LogFilter => &self.log_filter,
         }
     }
@@ -234,7 +238,15 @@ impl RelayApp {
             RuleName | RuleProcess | RuleHost | RulePort => {
                 &[RuleName, RuleProcess, RuleHost, RulePort]
             }
-            ConnectionFilter | LogFilter | DnsNames | ChainName => {
+            ExcludeProcesses | ExcludeTargets | Retention(_) => &[
+                ExcludeProcesses,
+                ExcludeTargets,
+                Retention(0),
+                Retention(1),
+                Retention(2),
+                Retention(3),
+            ],
+            ConnectionFilter | LogFilter | DnsNames | DnsServers | ChainName => {
                 self.blur_input(cx);
                 return;
             }
@@ -333,8 +345,13 @@ impl RelayApp {
                 | EditField::RuleProcess
                 | EditField::RuleHost
                 | EditField::RulePort => self.save_rule(cx),
+                EditField::ExcludeProcesses
+                | EditField::ExcludeTargets
+                | EditField::Retention(_) => self.save_connection_settings(cx),
                 EditField::ConnectionFilter | EditField::LogFilter => self.blur_input(cx),
-                EditField::ChainName | EditField::DnsNames => self.blur_input(cx),
+                EditField::ChainName | EditField::DnsNames | EditField::DnsServers => {
+                    self.blur_input(cx)
+                }
             },
             "z" if control && modifiers.shift => self.history_move(false, window, cx),
             "z" if control => self.history_move(true, window, cx),
@@ -470,7 +487,11 @@ impl RelayApp {
                                             .any(|p| &p.id == id && p.password_ref.is_some())
                                     }) =>
                                 {
-                                    input.tr("留空保留原密码", "Leave empty to keep password")
+                                    if input.proxy_username.trim().is_empty() {
+                                        input.tr("保存后移除认证", "Save to remove authentication")
+                                    } else {
+                                        input.tr("留空保留原密码", "Leave empty to keep password")
+                                    }
                                 }
                                 EditField::ProxyPassword | EditField::ProxyUsername => {
                                     if zh {
@@ -484,6 +505,10 @@ impl RelayApp {
                                 EditField::DnsNames => {
                                     "localhost; *.example.com; %SimpleHostnames%"
                                 }
+                                EditField::DnsServers => "1.1.1.1; 2606:4700:4700::1111",
+                                EditField::ExcludeProcesses => "example.exe; helper*; pid=123",
+                                EditField::ExcludeTargets => "192.168.0.0/16; 2001:db8::/32",
+                                EditField::Retention(_) => "0–86400",
                                 EditField::RuleProcess => "chrome.exe; firefox.exe",
                                 EditField::RuleHost => "*.example.com",
                                 EditField::RulePort => "80, 443, 8000-8080",
@@ -663,7 +688,7 @@ impl RelayApp {
         if (filter || field == EditField::ProxyPassword) && !self.field(field).is_empty() {
             inner = inner.child(
                 div()
-                    .id(("clear", field as usize))
+                    .id(format!("clear-{field:?}"))
                     .size(px(24.))
                     .flex_shrink_0()
                     .flex()

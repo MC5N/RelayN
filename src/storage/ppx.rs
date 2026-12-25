@@ -32,6 +32,28 @@ fn xml(s: &str) -> String {
 }
 
 pub fn validate(s: &AppState) -> Result<()> {
+    match &s.settings.dns_mode {
+        DnsMode::System | DnsMode::Remote => {}
+        DnsMode::Custom { servers } => {
+            ensure!(
+                !servers.is_empty(),
+                "Custom DNS requires at least one resolver"
+            );
+            ensure!(
+                servers
+                    .iter()
+                    .all(|server| server.trim().parse::<std::net::IpAddr>().is_ok()),
+                "Custom DNS contains an invalid resolver IP"
+            );
+        }
+    }
+    ensure!(
+        s.settings
+            .saved_dns_servers
+            .iter()
+            .all(|server| server.trim().parse::<std::net::IpAddr>().is_ok()),
+        "Saved DNS resolvers contain an invalid IP"
+    );
     let mut ids = HashSet::new();
     for p in &s.proxies {
         ensure!(
@@ -154,6 +176,7 @@ pub fn read(bytes: &[u8]) -> Result<AppState> {
         }
     }
     let list = child(root, "RuleList").context("Missing RuleList")?;
+    let last_rule = list.children().rfind(Node::is_element);
     for r in list.children().filter(Node::is_element) {
         ensure!(
             r.has_tag_name("Rule")
@@ -189,7 +212,8 @@ pub fn read(bytes: &[u8]) -> Result<AppState> {
         let ports = crate::parse_ports(&value(r, "Ports").unwrap_or_default())
             .map_err(anyhow::Error::msg)?;
         let order = state.rules.len() as u32 + 1;
-        let id = if name.eq_ignore_ascii_case("default")
+        let id = if Some(r) == last_rule
+            && name.eq_ignore_ascii_case("default")
             && process_pattern.is_none()
             && host_pattern.is_none()
             && ports.is_empty()
@@ -198,10 +222,6 @@ pub fn read(bytes: &[u8]) -> Result<AppState> {
         } else {
             format!("rule-{group}-{order}")
         };
-        ensure!(
-            !state.rules.iter().any(|r| r.id == DEFAULT_RULE),
-            "Default must be the final rule"
-        );
         state.rules.push(RouteRule {
             id,
             order,
@@ -220,8 +240,16 @@ pub fn read(bytes: &[u8]) -> Result<AppState> {
 pub fn export(s: &AppState) -> Result<Vec<u8>> {
     validate(s)?;
     ensure!(
+        !s.settings.strict_domains,
+        "PPX cannot represent the unknown-domain guard. Use JSON to preserve it."
+    );
+    ensure!(
         s.chains.is_empty() && s.settings.udp_policy == UdpPolicy::Rules,
         "For proxy chains or custom UDP settings use JSON"
+    );
+    ensure!(
+        matches!(&s.settings.dns_mode, DnsMode::System) && s.settings.saved_dns_servers.is_empty(),
+        "Relay global-tunnel DNS settings are not represented in PPX. Use JSON to preserve them."
     );
     let mut out=String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ProxifierProfile version=\"101\" platform=\"Windows\" product_id=\"0\" product_minver=\"400\">\n");
     writeln!(
@@ -355,6 +383,40 @@ mod tests {
         assert!(!roundtrip.proxies[0].enabled);
     }
     #[test]
+    fn dns_settings_are_validated_and_ppx_export_does_not_drop_them() {
+        let mut state = AppState::default();
+        state.settings.dns_mode = DnsMode::Custom {
+            servers: vec!["9.9.9.9".into(), "2001:4860:4860::8888".into()],
+        };
+        assert!(validate(&state).is_ok());
+        assert!(export(&state).is_err());
+
+        state.settings.dns_mode = DnsMode::Custom {
+            servers: vec!["dns.example".into()],
+        };
+        assert!(validate(&state).is_err());
+
+        state.settings.dns_mode = DnsMode::System;
+        state.settings.saved_dns_servers = vec!["not-an-ip".into()];
+        assert!(validate(&state).is_err());
+    }
+    #[test]
+    fn custom_default_name_round_trips_before_the_builtin_rule() {
+        let mut state = AppState::default();
+        state.rules.push(RouteRule {
+            id: "custom".into(),
+            name: "dEfAuLt".into(),
+            action: RouteAction::Block,
+            ..default_rule()
+        });
+        let back = read(&export(&state).unwrap()).unwrap();
+        assert_eq!(back.rules.len(), 2);
+        assert_ne!(back.rules[0].id, DEFAULT_RULE);
+        assert_eq!(back.rules[0].name, "dEfAuLt");
+        assert_eq!(back.rules[0].action, RouteAction::Block);
+        assert_eq!(back.rules[1].id, DEFAULT_RULE);
+    }
+    #[test]
     fn default_rule_must_remain_last() {
         let mut state = read(PROFILE.as_bytes()).unwrap();
         let default = state.rules.pop().unwrap();
@@ -370,7 +432,13 @@ mod tests {
         assert_eq!(state.rules[1].id, DEFAULT_RULE);
         let mut legacy = serde_json::to_value(state).unwrap();
         legacy.as_object_mut().unwrap().remove("chains");
-        for field in ["layout", "udp_policy", "dns_only", "dns_names"] {
+        for field in [
+            "layout",
+            "udp_policy",
+            "dns_only",
+            "dns_names",
+            "strict_domains",
+        ] {
             legacy["settings"].as_object_mut().unwrap().remove(field);
         }
         legacy["rules"][0].as_object_mut().unwrap().remove("name");
@@ -378,5 +446,12 @@ mod tests {
         assert_eq!(loaded.rules[0].label(), "#1");
         assert!(loaded.settings.layout.output && loaded.chains.is_empty());
         assert_eq!(loaded.settings.udp_policy, UdpPolicy::Rules);
+        assert!(!loaded.settings.strict_domains);
+        let mut guarded = AppState::default();
+        guarded.settings.strict_domains = true;
+        assert!(export(&guarded)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown-domain"));
     }
 }

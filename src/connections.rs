@@ -1,4 +1,5 @@
 use super::*;
+use crate::desktop::PANE_RADIUS;
 use crate::rule_engine::Status;
 impl RelayApp {
     pub(super) fn rule_status_text(&self, zh: bool) -> &'static str {
@@ -39,13 +40,14 @@ impl RelayApp {
     }
 }
 
+use crate::connection_view::{Item, Kind};
 use crate::desktop::{Action, Menu};
 use crate::monitor::bytes;
 use gpui::{fill, point, size, Bounds, Div, MouseButton};
 
-fn cell(col: usize) -> Div {
+fn cell(col: usize, columns: &[f32; 6]) -> Div {
     div()
-        .w(gpui::relative([0.20, 0.235, 0.145, 0.20, 0.11, 0.11][col]))
+        .w(gpui::relative(columns[col]))
         .min_w(px(0.))
         .h_full()
         .px(px(5.))
@@ -55,34 +57,29 @@ fn cell(col: usize) -> Div {
         .when(col >= 4, |v| v.justify_end())
 }
 impl RelayApp {
+    fn application_icon(&self, row: &monitor::Row, large: bool) -> Div {
+        let side = px(if large { 24. } else { 16. });
+        let slot = div().size(side).flex_shrink_0().mr(px(5.));
+        match self.app_icons.get(row.executable.as_ref()) {
+            Some(icon) => slot.child(gpui::img(icon).size(side)),
+            None => slot.child(
+                gpui::svg()
+                    .data(include_bytes!("icons/display.svg"))
+                    .size(side)
+                    .text_color(self.theme.muted),
+            ),
+        }
+    }
     pub fn connection_table(&self, cx: &mut Context<Self>) -> Div {
         let m = &self.monitor;
         let config = &self.state.settings.layout;
+        let columns = list_controls::widths(config.connection_columns);
         let verbose = config.verbose;
         let large = config.large;
         let now = m.now.unwrap_or_else(SystemTime::now);
-        let filter = self.connection_filter.trim().to_lowercase();
-        let indices = m
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                (filter.is_empty()
-                    || format!(
-                        "{} {} {} {} {} {} {}",
-                        r.process,
-                        r.pid.unwrap_or_default(),
-                        r.target,
-                        r.destination,
-                        r.protocol,
-                        r.decision,
-                        r.state
-                    )
-                    .to_lowercase()
-                    .contains(&filter))
-                .then_some(i)
-            })
-            .collect::<Vec<_>>();
+        let view = self.connection_view();
+        let visible = view.count;
+
         let mut header = div()
             .flex()
             .w_full()
@@ -113,26 +110,30 @@ impl RelayApp {
                 ""
             };
             header = header.child(
-                cell(i)
+                cell(i, &columns)
                     .id(("column", i))
                     .tooltip(self.tip(self.tr(
-                        "单击排序，再次单击反向排序",
-                        "Click to sort, click again to reverse",
+                        "单击排序，再次反向，第三次恢复默认",
+                        "Click to sort, reverse, then reset",
                     )))
-                    .border_r_1()
-                    .border_color(self.theme.border)
                     .hover(|s| s.bg(self.theme.hover))
-                    .child(format!("{title}{arrow}"))
+                    .child(
+                        div()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(format!("{title}{arrow}")),
+                    )
                     .on_click(cx.listener(move |a, _, _, cx| {
                         let m = &mut a.monitor;
+                        let reset = m.sort == Some(i) && m.descending;
                         m.descending = m.sort == Some(i) && !m.descending;
-                        m.sort = Some(i);
-                        m.sort_rows();
+                        m.sort = (!reset).then_some(i);
+                        m.sort_rows(&a.state.settings.layout.connection_view);
                         cx.notify();
                     })),
             );
         }
-        let count = indices.len();
+        let count = view.items.len();
         let entity = cx.entity().downgrade();
         let list = gpui::uniform_list("connection-list", count, move |range, _, cx| {
             let Some(owner) = entity.upgrade() else {
@@ -140,19 +141,70 @@ impl RelayApp {
             };
             let app = owner.read(cx);
             range
-                .filter_map(|i| app.monitor.rows.get(*indices.get(i)?))
-                .map(|r| {
+                .filter_map(|i| {
+                    let prefs = &app.state.settings.layout.connection_view;
+                    let index = match *view.items.get(i)? {
+                        Item::Connection(index) => index,
+                        Item::Group {
+                            first,
+                            count,
+                            collapsed,
+                        } => {
+                            let representative = app.monitor.rows.get(first)?;
+                            let process = &representative.process;
+                            let key = process.to_lowercase();
+                            let group = entity.clone();
+                            return Some(
+                                div()
+                                    .id(format!("group-{key}"))
+                                    .flex()
+                                    .items_center()
+                                    .pl(px(8.))
+                                    .h(px(if large { 34. } else { 24. }))
+                                    .w_full()
+                                    .bg(app.theme.panel)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(app.theme.hover))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(div().w(px(13.)).child(if collapsed {
+                                        "▸"
+                                    } else {
+                                        "▾"
+                                    }))
+                                    .child(app.application_icon(representative, large))
+                                    .child(format!("{process}   ({count})"))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = group.update(cx, |a, cx| {
+                                            let set = &mut a.monitor.filters.collapsed;
+                                            if !set.remove(&key) {
+                                                set.insert(key.clone());
+                                            }
+                                            a.check_selection();
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                        }
+                    };
+                    let r = app.monitor.rows.get(index)?;
+                    let ended = r.is_closed(now, prefs);
                     let selected = app.monitor.selected == Some(r.id);
                     let id = r.id;
-                    let color = if r.failed {
+                    let color = if r.failed() {
                         app.theme.warning
-                    } else if r.ended {
+                    } else if r.kind == Kind::Interrupted {
+                        app.theme.interruption
+                    } else if ended || r.kind == Kind::Observed {
                         app.theme.muted
-                    } else if r.state.starts_with("SYN") {
-                        app.theme.accent
                     } else {
                         app.theme.text
                     };
+                    let decision_color = match r.kind {
+                        Kind::Direct if !ended => app.theme.accent,
+                        Kind::Proxy if !ended => app.theme.success,
+                        _ => color,
+                    };
+                    let repeats = view.repeats.get(&index).copied().unwrap_or(1);
                     let view = entity.clone();
                     let context = entity.clone();
                     let mut row = div()
@@ -162,11 +214,7 @@ impl RelayApp {
                         .h(px(if large { 34. } else { 24. }))
                         .w_full()
                         .text_color(color)
-                        .bg(if selected {
-                            app.theme.selected
-                        } else {
-                            app.theme.canvas
-                        })
+                        .when(selected, |v| v.bg(app.theme.selected))
                         .rounded(px(4.))
                         .when(!selected, |v| v.hover(|s| s.bg(app.theme.hover)))
                         .on_click(move |ev, window, cx| {
@@ -185,36 +233,50 @@ impl RelayApp {
                                 a.context_menu(Menu::Connection, ev.position, cx);
                             });
                         });
-                    for (j, value) in r.columns(verbose, now).into_iter().enumerate() {
-                        row = row.child(
-                            cell(j)
-                                .when(j == 0, |v| {
-                                    v.child(
-                                        gpui::svg()
-                                            .data(include_bytes!("icons/layout-dashboard.svg"))
-                                            .size(px(if large { 22. } else { 14. }))
-                                            .flex_shrink_0()
-                                            .mr(px(5.))
-                                            .text_color(if r.ended {
-                                                app.theme.muted
-                                            } else {
-                                                app.theme.accent
-                                            }),
-                                    )
-                                })
-                                .child(div().min_w(px(0.)).truncate().child(value)),
-                        );
+                    for (j, mut value) in r
+                        .display_columns(verbose, now, prefs)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if j == 2 && repeats > 1 {
+                            value.push_str(&format!(" × {repeats}"));
+                        }
+                        let content = cell(j, &columns)
+                            .when(j == 3, |v| v.text_color(decision_color))
+                            .when(j == 0 && prefs.grouped, |v| v.pl(px(18.)))
+                            .when(j == 0, |v| v.child(app.application_icon(r, large)))
+                            .child(div().min_w(px(0.)).truncate().child(value));
+                        row = if let (2, Some(detail)) = (j, &r.detail) {
+                            let mut text = detail.clone();
+                            if let Some(ms) = r.dns.as_ref().and_then(|d| d.elapsed_ms) {
+                                text.push_str(app.tr("\n从写出查询到报错 ", "\nTime from query to error "));
+                                text.push_str(&format!("{ms} ms"));
+                            }
+                            if repeats > 1 {
+                                text.push_str(app.tr(
+                                    "\n收发量和耗时仅对应本次记录，可在“含历史”中逐条查看。",
+                                    "\nBytes and timing are for this attempt. See History for all attempts.",
+                                ));
+                            }
+                            row.child(content.id(("error", id)).tooltip(app.tip(text)))
+                        } else if j == 1 && r.dns.is_some() {
+                            row.child(content.id(("dns-target", id)).tooltip(app.tip(r.target_label())))
+                        } else {
+                            row.child(content)
+                        };
                     }
-                    row
+                    Some(row)
                 })
                 .collect()
         })
+        .track_scroll(&m.connections_scroll)
         .min_h(px(0.))
         .flex_1();
         let rail = div()
             .w(px(31.))
             .h_full()
             .bg(self.theme.panel)
+            .rounded_bl(px(PANE_RADIUS - 1.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -290,13 +352,15 @@ impl RelayApp {
             .border_1()
             .border_color(self.theme.border)
             .bg(self.theme.canvas)
-            .rounded(px(8.))
+            .rounded(px(PANE_RADIUS))
             .overflow_hidden()
-            .child(self.caption(
-                format!("{}  ({count})", self.tr("连接", "Connections")),
+            .child(self.caption_with_hidden(
+                format!("{}  ({visible})", self.tr("连接", "Connections")),
                 Action::Connections,
+                m.rows.len() - visible,
                 cx,
             ))
+            .child(self.filter_bar(cx))
             .child(
                 div().flex_1().min_h(px(0.)).flex().child(rail).child(
                     div()
@@ -304,7 +368,8 @@ impl RelayApp {
                         .min_w(px(0.))
                         .flex()
                         .flex_col()
-                        .child(header)
+                        .pb(px(PANE_RADIUS - 1.))
+                        .child(self.resizable_header(header, columns, cx))
                         .when(count == 0, |v| {
                             v.child(
                                 div()
@@ -313,7 +378,11 @@ impl RelayApp {
                                     .child(self.tr("暂无匹配连接", "No matching connections")),
                             )
                         })
-                        .child(list),
+                        .child(self.list_with_scrollbar(
+                            list_controls::List::Connections,
+                            list,
+                            cx,
+                        )),
                 ),
             )
     }
@@ -328,10 +397,17 @@ impl RelayApp {
         };
         vec![
             (self.tr("活动连接", "Active"), m.active.to_string()),
-            (self.tr("连接总数", "Processed"), m.processed.to_string()),
+            (
+                self.tr("连接总数", "Processed"),
+                m.counts.processed.to_string(),
+            ),
             (
                 self.tr("失败 / 阻止", "Failed / Blocked"),
-                format!("{} / {}", m.failed, m.blocked),
+                format!("{} / {}", m.counts.failed, m.counts.blocked),
+            ),
+            (
+                self.tr("传输中断", "Interrupted"),
+                m.counts.interrupted.to_string(),
             ),
             (self.tr("已发送", "Sent"), readable(0)),
             (self.tr("已接收", "Received"), readable(1)),
@@ -345,7 +421,7 @@ impl RelayApp {
             .flex_1()
             .min_h(px(0.))
             .bg(self.theme.canvas)
-            .rounded(px(8.))
+            .rounded(px(PANE_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(self.theme.border)
@@ -383,6 +459,7 @@ impl RelayApp {
                         .w(px(31.))
                         .h_full()
                         .bg(self.theme.panel)
+                        .rounded_bl(px(PANE_RADIUS - 1.))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -495,7 +572,7 @@ impl RelayApp {
             .flex_1()
             .min_h(px(0.))
             .bg(self.theme.canvas)
-            .rounded(px(8.))
+            .rounded(px(PANE_RADIUS))
             .overflow_hidden()
             .border_1()
             .border_color(self.theme.border)
@@ -553,7 +630,6 @@ impl RelayApp {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .bg(self.theme.canvas)
                             .p(px(6.))
                             .overflow_hidden()
                             .child(graph),
@@ -579,7 +655,10 @@ impl RelayApp {
                         )
                     })
                     .when(!m.trace && !m.routed, |v| {
-                        v.child(self.tr("流量统计需要管理员权限", "ETW requires elevation"))
+                        v.child(self.tr(
+                            "ETW 不可用，UDP 仅显示本地端点",
+                            "ETW unavailable · local UDP endpoints only",
+                        ))
                     }),
             )
     }

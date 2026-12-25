@@ -7,9 +7,10 @@ use crate::model::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::future::Future;
 use std::net::IpAddr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{lookup_host, TcpStream};
+use tokio::net::TcpStream;
 
 #[derive(Clone)]
 pub struct FlowPolicy {
@@ -18,6 +19,7 @@ pub struct FlowPolicy {
     pub remote_dns: bool,
     dns_names: String,
     dns_only: bool,
+    strict_domains: bool,
     pub udp: UdpPolicy,
     chains: Vec<ProxyChain>,
 }
@@ -30,12 +32,31 @@ pub enum SelectedRoute {
     Chain(String, ChainKind, Vec<ProxyEndpoint>),
 }
 
+fn domain_candidate(rule: &RouteRule, process: &str, pid: Option<u32>, port: u16) -> bool {
+    let Some(pattern) = rule.host_pattern.as_deref() else {
+        return false;
+    };
+    rule.enabled
+        && pattern != crate::model::LOCALHOST_PATTERN
+        && matches_port(&rule.ports, port)
+        && matches_process(rule.process_pattern.as_deref(), process, pid)
+        && crate::core::policy::patterns(pattern).any(|part| {
+            part != "*"
+                && part.parse::<IpAddr>().is_err()
+                && !part.contains('/')
+                && !part.split_once('-').is_some_and(|(lo, hi)| {
+                    lo.trim().parse::<IpAddr>().is_ok() && hi.trim().parse::<IpAddr>().is_ok()
+                })
+        })
+}
+
 impl FlowPolicy {
     pub fn new(state: &AppState) -> Self {
         Self {
             rules: state.rules.clone(),
             dns_names: state.settings.dns_names.clone(),
             dns_only: state.settings.dns_only,
+            strict_domains: state.settings.strict_domains,
             udp: state.settings.udp_policy,
             chains: state.chains.clone(),
             proxies: state.proxies.clone(),
@@ -67,19 +88,14 @@ impl FlowPolicy {
     ) -> (Option<String>, Vec<u8>) {
         // Keep names in the standard web logs. On other ports, avoid delaying
         // server-first protocols unless a domain rule could affect this flow.
-        let needs_name = matches!(port, 80 | 443)
-            || self.rules.iter().any(|rule| {
-                rule.enabled
-                    && matches_port(&rule.ports, port)
-                    && rule.host_pattern.as_deref().is_some_and(|host| {
-                        !matches!(host, "" | "*") && host.parse::<IpAddr>().is_err()
-                    })
-                    && matches_process(rule.process_pattern.as_deref(), process, pid)
-            });
-        if !needs_name {
+        let domain_rule = self
+            .rules
+            .iter()
+            .any(|rule| domain_candidate(rule, process, pid, port));
+        if !domain_rule && !matches!(port, 80 | 443) {
             return (None, Vec::new());
         }
-        crate::flow_names::sniff(stream).await
+        crate::flow_names::sniff(stream, domain_rule).await
     }
 
     pub fn select_target(
@@ -91,7 +107,58 @@ impl FlowPolicy {
     ) -> (Option<u32>, SelectedRoute) {
         self.select_flow(process, None, name, ip, port, false)
     }
-    pub fn select_flow(
+    pub fn select_observed(
+        &self,
+        process: &str,
+        pid: Option<u32>,
+        visible: Option<&str>,
+        hint: Option<&str>,
+        dst: std::net::SocketAddr,
+        udp: bool,
+    ) -> (Option<u32>, SelectedRoute) {
+        if udp && self.udp == UdpPolicy::Direct {
+            return (None, SelectedRoute::Direct);
+        }
+        let ip = dst.ip().to_string();
+        let select = |name| self.select_flow(process, pid, name, &ip, dst.port(), udp);
+        if visible.is_some() {
+            return select(visible);
+        }
+        // A cached answer may refer to another connection. Keep an IP block
+        // and never allow an inferred name to turn a proxy route into direct.
+        let original = select(None);
+        if original.1 == SelectedRoute::Block {
+            return original;
+        }
+        if let Some(name) = hint {
+            let inferred = select(Some(name));
+            if inferred.1 != SelectedRoute::Direct {
+                return inferred;
+            }
+        }
+        let port = dst.port();
+        if self.strict_domains
+            && original.1 == SelectedRoute::Direct
+            && (port == 443 || (!udp && port == 80))
+        {
+            // A missing name matters only ahead of the selected direct route.
+            if let Some(guard) = self
+                .rules
+                .iter()
+                .filter(|r| {
+                    original.0.is_none_or(|order| r.order < order)
+                        && r.action != RouteAction::Direct
+                        && domain_candidate(r, process, pid, port)
+                })
+                .min_by_key(|r| r.order)
+            {
+                return (Some(guard.order), SelectedRoute::Block);
+            }
+        }
+        original
+    }
+
+    fn select_flow(
         &self,
         process: &str,
         pid: Option<u32>,
@@ -139,6 +206,11 @@ impl FlowPolicy {
                     SelectedRoute::Block
                 } else if let Some(p) = proxy(id) {
                     SelectedRoute::Proxy(p)
+                } else if udp {
+                    // Sequential and failover chains are TCP-only. Keep an
+                    // unsupported UDP match closed instead of creating a route
+                    // that the UDP forwarder must fail after connection setup.
+                    SelectedRoute::Block
                 } else if let Some(chain) = self.chains.iter().find(|c| c.id == id) {
                     let nodes = chain
                         .members
@@ -167,6 +239,24 @@ impl FlowPolicy {
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 pub type Socket = Box<dyn Stream>;
+
+pub(crate) async fn try_destination_candidates<F, Fut>(
+    candidates: impl IntoIterator<Item = String>,
+    mut attempt: F,
+) -> Result<Socket>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Socket>>,
+{
+    let mut last_error = None;
+    for candidate in candidates {
+        match attempt(candidate).await {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No destination addresses")))
+}
 
 /// The caller establishes the TCP connection to the proxy outside the capture interface.
 pub async fn negotiate(
@@ -199,16 +289,11 @@ pub async fn negotiate_stream(
     }
     let username = endpoint.username.as_deref().unwrap_or("");
     let password = proxy_password(endpoint)?;
-    let goal = if !remote_dns && host.parse::<IpAddr>().is_err() {
-        lookup_host((host, port))
-            .await?
-            .find(|addr| endpoint.protocol != ProxyProtocol::Socks4 || addr.is_ipv4())
-            .context("No suitable destination address")?
-            .ip()
-            .to_string()
-    } else {
-        host.to_owned()
-    };
+    ensure!(
+        remote_dns || host.parse::<IpAddr>().is_ok(),
+        "Local DNS destinations must be resolved and retried before proxy negotiation"
+    );
+    let goal = host.to_owned();
     match endpoint.protocol {
         ProxyProtocol::Http | ProxyProtocol::Https => {
             http_connect(&mut io, &goal, port, username, password.as_deref()).await?
@@ -410,6 +495,133 @@ mod tests {
     }
 
     #[test]
+    fn dns_hint_cannot_override_an_ip_block_or_proxy_with_direct() {
+        let mut profile = AppState::default();
+        let edge = endpoint(ProxyProtocol::Socks5);
+        profile.proxies.push(edge.clone());
+        profile.rules = vec![
+            RouteRule {
+                host_pattern: Some("shared.test".into()),
+                order: 1,
+                ..crate::model::localhost_rule()
+            },
+            RouteRule {
+                host_pattern: Some("192.0.2.42".into()),
+                order: 2,
+                action: RouteAction::Block,
+                ..crate::model::default_rule()
+            },
+        ];
+        let decide = |profile: &AppState| {
+            FlowPolicy::new(profile).select_observed(
+                "app.exe",
+                None,
+                None,
+                Some("shared.test"),
+                "192.0.2.42:443".parse().unwrap(),
+                true,
+            )
+        };
+        assert_eq!(decide(&profile), (Some(2), SelectedRoute::Block));
+        profile.rules[1].action = RouteAction::Proxy;
+        profile.rules[1].proxy_id = Some(edge.id.clone());
+        assert_eq!(decide(&profile), (Some(2), SelectedRoute::Proxy(edge)));
+    }
+
+    #[test]
+    fn strict_domains_still_allows_a_dns_matched_proxy() {
+        let mut profile = AppState::default();
+        let proxy = endpoint(ProxyProtocol::Socks5);
+        profile.proxies.push(proxy.clone());
+        profile.settings.strict_domains = true;
+        profile.rules = vec![RouteRule {
+            host_pattern: Some("*.example.test".into()),
+            action: RouteAction::Proxy,
+            proxy_id: Some(proxy.id.clone()),
+            ..crate::model::localhost_rule()
+        }];
+        let policy = FlowPolicy::new(&profile);
+        let decide = |hint: Option<&str>| {
+            policy
+                .select_observed(
+                    "browser.exe",
+                    None,
+                    None,
+                    hint,
+                    "192.0.2.4:443".parse().unwrap(),
+                    true,
+                )
+                .1
+        };
+        assert_eq!(decide(None), SelectedRoute::Block);
+        assert_eq!(
+            decide(Some("cdn.example.test")),
+            SelectedRoute::Proxy(proxy)
+        );
+        assert_eq!(decide(Some("other.test")), SelectedRoute::Block);
+    }
+
+    #[test]
+    fn unknown_web_name_guard_respects_rule_order_ports_and_udp_mode() {
+        let mut profile = AppState::default();
+        profile.rules = vec![
+            RouteRule {
+                host_pattern: Some("*.example.test".into()),
+                order: 2,
+                process_pattern: Some("app.exe".into()),
+                action: RouteAction::Block,
+                ports: vec![PortRange {
+                    start: 443,
+                    end: 443,
+                }],
+                ..crate::model::localhost_rule()
+            },
+            RouteRule {
+                order: 3,
+                ..crate::model::default_rule()
+            },
+        ];
+        let decide = |profile: &AppState, app, name: Option<&str>, port, udp| {
+            FlowPolicy::new(profile)
+                .select_observed(app, None, name, None, ([192, 0, 2, 1], port).into(), udp)
+                .1
+        };
+        assert_eq!(
+            decide(&profile, "app.exe", None, 443, false),
+            SelectedRoute::Direct
+        );
+        profile.settings.strict_domains = true;
+        for udp in [false, true] {
+            assert_eq!(
+                decide(&profile, "app.exe", None, 443, udp),
+                SelectedRoute::Block
+            );
+            assert_eq!(
+                decide(&profile, "app.exe", Some("other.test"), 443, udp),
+                SelectedRoute::Direct
+            );
+            assert_eq!(
+                decide(&profile, "app.exe", None, 80, udp),
+                SelectedRoute::Direct
+            );
+            assert_eq!(
+                decide(&profile, "other.exe", None, 443, udp),
+                SelectedRoute::Direct
+            );
+        }
+        profile.settings.udp_policy = UdpPolicy::Direct;
+        assert_eq!(
+            decide(&profile, "app.exe", None, 443, true),
+            SelectedRoute::Direct
+        );
+        profile.rules[1].order = 1;
+        assert_eq!(
+            decide(&profile, "app.exe", None, 443, false),
+            SelectedRoute::Direct
+        );
+    }
+
+    #[test]
     fn ordered_process_rule_uses_selected_node_and_fails_closed_when_removed() {
         let mut profile = AppState::default();
         let node = endpoint(ProxyProtocol::Http);
@@ -466,6 +678,7 @@ mod tests {
                 .select_flow("app.exe", Some(2), None, "192.0.2.1", 443, udp)
                 .1
         };
+        assert_eq!(route(&s, true), SelectedRoute::Block);
         assert_eq!(
             route(&s, false),
             SelectedRoute::Chain("pair".into(), ChainKind::Sequential, s.proxies.clone())
@@ -489,6 +702,33 @@ mod tests {
         s.settings.dns_only = true;
         assert!(FlowPolicy::new(&s).resolve_remotely(Some("a.example.test")));
         assert!(!FlowPolicy::new(&s).resolve_remotely(None));
+    }
+
+    #[tokio::test]
+    async fn domain_rule_waits_for_delayed_http_headers() {
+        let mut profile = AppState::default();
+        profile.rules.push(RouteRule {
+            host_pattern: Some("*.example.test".into()),
+            action: RouteAction::Block,
+            ..crate::model::localhost_rule()
+        });
+        let policy = FlowPolicy::new(&profile);
+        let (mut writer, mut reader) = tokio::io::duplex(128);
+        let request = b"GET / HTTP/1.1\r\nHost: api.example.test\r\n\r\n";
+        let send = async {
+            writer.write_all(&request[..22]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            writer.write_all(&request[22..]).await.unwrap();
+        };
+        let ((), (host, replay)) =
+            tokio::join!(send, policy.inspect_tcp(&mut reader, "app.exe", None, 80));
+        assert_eq!(
+            policy
+                .select_target("app.exe", host.as_deref(), "192.0.2.1", 80)
+                .1,
+            SelectedRoute::Block
+        );
+        assert_eq!(replay, request);
     }
 
     #[tokio::test]
@@ -600,5 +840,49 @@ mod tests {
             server.await??;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn destination_fallback_retries_later_dns_addresses() -> Result<()> {
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let socket = try_destination_candidates(
+            ["192.0.2.1".to_owned(), "2001:db8::2".to_owned()],
+            |candidate| {
+                let attempted = attempted.clone();
+                async move {
+                    attempted.lock().unwrap().push(candidate.clone());
+                    if candidate == "192.0.2.1" {
+                        anyhow::bail!("first address was rejected")
+                    }
+                    let (socket, _peer) = tokio::io::duplex(16);
+                    Ok(Box::new(socket) as Socket)
+                }
+            },
+        )
+        .await?;
+        drop(socket);
+        assert_eq!(*attempted.lock().unwrap(), ["192.0.2.1", "2001:db8::2"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_dns_requires_a_retrying_caller() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let result = negotiate(
+            stream,
+            &endpoint(ProxyProtocol::Socks5),
+            "example.test",
+            443,
+            false,
+        )
+        .await;
+        let error = match result {
+            Ok(_) => panic!("hostname should be resolved before negotiation"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("resolved and retried"));
     }
 }

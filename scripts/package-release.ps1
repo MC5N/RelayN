@@ -33,7 +33,9 @@ if (-not $VcRuntime -or (Get-AuthenticodeSignature -LiteralPath $VcRuntime).Stat
     throw 'Supply the signed x64 vcruntime140.dll from the Visual C++ redistributable directory using -VcRuntime.'
 }
 
+& (Join-Path $PSScriptRoot 'build-guide.ps1')
 $artifacts = @(
+    @{ Source = (Join-Path $root 'target/release/docs/guide.html'); Destination = (Join-Path $stage 'docs/guide.html') },
     @{ Source = $VcRuntime; Destination = (Join-Path $stage 'vcruntime140.dll') },
     @{ Source = (Join-Path $root 'target/release/relay.exe'); Destination = (Join-Path $stage 'relay.exe') },
     @{ Source = (Join-Path $root 'target/release/relay-service.exe'); Destination = (Join-Path $stage 'relay-service.exe') },
@@ -62,6 +64,7 @@ if (Test-Path -LiteralPath $stage) {
     Remove-Item -LiteralPath $existing.FullName -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'examples') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'docs') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'licenses') | Out-Null
 foreach ($artifact in $artifacts) {
     Copy-Item -LiteralPath $artifact.Source -Destination $artifact.Destination -Force
